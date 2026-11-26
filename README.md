@@ -17,11 +17,16 @@ Every run outputs JSON telemetry, an interactive HTML/Chart.js dyno curve, and a
 ### Installation
 
 ```bash
+pip install polydyno
+```
+
+Or install from source for development:
+```bash
 git clone https://github.com/parrot-software-bc/polydyno.git
 cd polydyno
 python -m venv venv
 source venv/bin/activate   # Windows: venv\Scripts\activate
-pip install -e .           # or: pip install -r requirements.txt (pins match pyproject.toml)
+pip install -e .
 ```
 
 Copy `.env.example` to `.env` before running live API models (API keys are only required for `--mode live`; simulation uses `--mode sim` and needs no keys):
@@ -149,8 +154,8 @@ $$\text{Net Torque} = \max\left(0, \text{Gross Torque} - \text{Retry Tax} - \tex
 
 | Path | Condition | Gross torque |
 | :--- | :--- | :--- |
-| **Lean** | `Σ input_tokens ≤ 250,000` | Blended anti-dilution path: `0.5 ×` load-track intact torque `+ 0.6 ×` weighted-intact torque (both normalized by `max(|TURN_SPECS|, 1)`). Preserves calibrated short/sim runs. |
-| **Strict** | `Σ input_tokens > 250,000` | **No blend.** `Gross = round(1000 × Load × (Weighted Intact / run_benchmark) × Retention)` where `run_benchmark = min(turns completed, |TURN_SPECS|)`. Long live sessions cannot earn inflated torque from the legacy blend. |
+| **Lean** | `Σ input_tokens ≤ 250,000` | Blended anti-dilution path: `0.5 ×` load-track intact torque `+ 0.6 ×` weighted-intact torque (both normalized by `max(len(TURN_SPECS), 1)`). Preserves calibrated short/sim runs. |
+| **Strict** | `Σ input_tokens > 250,000` | **No blend.** `Gross = round(1000 × Load × (Weighted Intact / run_benchmark) × Retention)` where `run_benchmark = min(turns completed, len(TURN_SPECS))`. Long live sessions cannot earn inflated torque from the legacy blend. |
 
 ---
 
