@@ -10,6 +10,8 @@ Polydyno evaluates agent state retention across long sessions. Instead of isolat
 
 Every run outputs JSON telemetry, an interactive HTML/Chart.js dyno curve, and an ASCII dyno slip scored across **PolyScore (0–1000)**, **Structural Torque**, **Thermal Grade (BSFC & token burn)**, and a tamper-evident workload hash. PolyScore couples AST invariant retention with **token economics**: per-turn bloat flags, cumulative context burn, and non-diluted recovery overhead on long sessions.
 
+> **Looking for the local token compression runtime?** Check out [**Polycracker ECU**](https://github.com/parrot-software-bc/polycracker-ecu) ([PyPI](https://pypi.org/project/polycracker-ecu/) · [Downloads & Docs](https://ecu.polycracker.dev)) — deterministic local Python AST pruning calibrated with [The Tuning House](https://ecu.polycracker.dev/tuning-house.html).
+
 ---
 
 ## Quickstart
