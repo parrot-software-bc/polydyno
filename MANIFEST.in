@@ -1,6 +1,8 @@
 include LICENSE
 include schema.sql
 include invariants.yaml
+include mcp_manifest.json
+include mcp_invariants.yaml
 include requirements.txt
 recursive-exclude venv *
 recursive-exclude results *

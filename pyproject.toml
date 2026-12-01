@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "polydyno"
-version = "0.2.0"
+version = "0.3.0"
 description = "Polydyno — 50-turn PostgreSQL context drift benchmark (PolyScore, Eddy-Current load, tamper-evident workload)."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -41,6 +41,8 @@ include-package-data = true
 py-modules = [
     "autopsy",
     "dyno_test",
+    "mcp_validator",
+    "mcp_workload",
     "polydyno",
     "providers",
     "telemetry",
@@ -49,4 +51,4 @@ py-modules = [
 ]
 
 [tool.setuptools.package-data]
-"*" = ["schema.sql", "invariants.yaml"]
+"*" = ["schema.sql", "invariants.yaml", "mcp_manifest.json", "mcp_invariants.yaml"]
