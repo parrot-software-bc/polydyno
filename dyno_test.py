@@ -55,6 +55,7 @@ from telemetry import (
     render_summary,
 )
 from validator import ValidationResult, extract_sql_block, load_invariants, validate_response
+from bundle_paths import bundle_data_root
 from workload import (
     InvariantMode,
     LoadStage,
@@ -63,7 +64,7 @@ from workload import (
     decorate_turn_prompt,
 )
 
-ROOT = Path(__file__).resolve().parent
+ROOT = bundle_data_root(__file__)
 DEFAULT_SCHEMA_PATH = ROOT / "schema.sql"
 DEFAULT_INVARIANTS_PATH = ROOT / "invariants.yaml"
 
