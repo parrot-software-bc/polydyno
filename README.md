@@ -59,6 +59,27 @@ Each run writes three local artifacts under `results/` (gitignored):
 * `dyno_chart_<timestamp>.html` — interactive Chart.js curve with recovery overlays and KPI scorecard
 * `dyno_report_<timestamp>.md` — GFM-formatted summary for PRs and issues
 
+**Load intensity (`--load`)** — all commands above default to **`stage2`** (adversarial context noise, incident-style knocks, and temporal traps). Use `--load` on **either track** to change how hard each turn hits and how structural torque is scaled:
+
+| `--load` | Intensity | What changes |
+| :--- | :--- | :--- |
+| `stage1` | Lighter | Gentler prompt growth; lower Eddy-Current torque multiplier (×0.4) |
+| `stage2` | **Default** | Adversarial noise + temporal state traps (×0.7) |
+| `outlaw` | Heaviest | Maximum knocks (×1.0); on **`--track sql`**, each turn also requires **matching Pydantic models** alongside the DDL |
+
+```bash
+# Warmer SQL smoke test
+polydyno --mode sim --load stage1 --open-chart
+
+# Full dual-artifact SQL gauntlet (DDL + Pydantic)
+polydyno --mode sim --load outlaw --open-chart
+
+# MCP at default adversarial load (explicit; same as omitting --load)
+polydyno --track mcp --mode sim --load stage2 --open-chart
+```
+
+For scoring math and torque multipliers, see [Eddy-Current Load Stages](#eddycurrent-load-stages-load) below.
+
 ### 3. Benchmark a real model (`--mode live`)
 
 Export your provider key as an environment variable (`OPENAI_API_KEY` or `ANTHROPIC_API_KEY`), or place it in a `.env` file in your working directory (source clones include `.env.example`; `OPENAI_BASE_URL` and `ANTHROPIC_BASE_URL` are also supported for proxies/gateways):
