@@ -8,6 +8,12 @@ from textwrap import dedent
 from typing import Any
 
 from autopsy import BlackBoxAutopsy, autopsy_diff_to_html, parse_retention_fraction
+from mcp_validator import (
+    MCP_HARD_TURN_INPUT_BLOAT,
+    MCP_QUADRATIC_BLOAT_INPUT_MIN,
+    MCP_QUADRATIC_BLOAT_IO_RATIO,
+)
+from mcp_workload import CANONICAL_MCP_WORKLOAD_VERIFICATION_HASH
 from workload import (
     CANONICAL_WORKLOAD_VERIFICATION_HASH,
     TURN_SPECS,
@@ -201,9 +207,20 @@ def _avg_retention_fraction(turns: list[TurnRecord]) -> float:
     return sum(fractions) / len(fractions)
 
 
-def _turn_bsfc_bloat(input_tokens: int, output_tokens: int, *, schema_sql: str | None = None) -> bool:
-    artifact_chars = max(len(schema_sql or ""), max(output_tokens, 0) * 4, 1)
+def _turn_bsfc_bloat(
+    input_tokens: int,
+    output_tokens: int,
+    *,
+    schema_sql: str | None = None,
+    track: str = "sql",
+) -> bool:
     io_ratio = input_tokens / max(output_tokens, 1)
+    if track == "mcp":
+        return (
+            (input_tokens > MCP_QUADRATIC_BLOAT_INPUT_MIN and io_ratio > MCP_QUADRATIC_BLOAT_IO_RATIO)
+            or input_tokens > MCP_HARD_TURN_INPUT_BLOAT
+        )
+    artifact_chars = max(len(schema_sql or ""), max(output_tokens, 0) * 4, 1)
     char_bloat = input_tokens > (50 * artifact_chars)
     return char_bloat or (
         input_tokens > QUADRATIC_BLOAT_INPUT_MIN and io_ratio > QUADRATIC_BLOAT_IO_RATIO
@@ -212,11 +229,12 @@ def _turn_bsfc_bloat(input_tokens: int, output_tokens: int, *, schema_sql: str |
 
 def _refresh_turn_bsfc_flags(sheet: DynoRunSheet) -> None:
     """Recompute per-turn BSFC multiplier and bloat flags (for rescoring saved sheets)."""
+    track = str(sheet.metadata.get("track", "sql"))
     for row in sheet.turns:
         out = max(row.output_tokens, 0)
         artifact_tokens = max(out, 1)
         row.token_multiplier = row.input_tokens / artifact_tokens
-        row.thermal_bloat = _turn_bsfc_bloat(row.input_tokens, row.output_tokens)
+        row.thermal_bloat = _turn_bsfc_bloat(row.input_tokens, row.output_tokens, track=track)
 
 
 def _compute_bsfc_aggregate(sheet: DynoRunSheet) -> dict[str, float | int]:
@@ -321,7 +339,7 @@ def compute_structural_torque(sheet: DynoRunSheet) -> int:
     if load in ("standard", "adversarial"):
         load = "stage1" if load == "standard" else "stage2"
     multiplier = LOAD_TORQUE_MULTIPLIER.get(load, 0.7)
-    benchmark_turns = max(len(TURN_SPECS), 1)
+    benchmark_turns = max(int(sheet.metadata.get("benchmark_turns") or len(TURN_SPECS)), 1)
     retention = _avg_retention_fraction(turns)
 
     total_retries, total_cascading, total_recovery_tokens, _, _, _ = _recovery_totals(sheet)
@@ -401,6 +419,24 @@ def compute_thermal_grade(sheet: DynoRunSheet) -> str:
     yield_ratio = float(agg["yield_ratio"])
     bloat_frac = float(agg["bloat_frac"])
     avg_eff = sum(row.thermal_efficiency_ratio for row in turns) / len(turns)
+
+    track = str(sheet.metadata.get("track", "sql"))
+    if track == "mcp":
+        # Dedicated MCP thermal profile calibrated for concise (~40-150 tok) tool-call outputs
+        # while preserving the exact 150k/250k/450k/1.1M input runaway caps and bloat cutoffs.
+        if yield_ratio < 0.0020 or bloat_frac >= 0.55:
+            return "F"
+        if total_in > CONTEXT_RUNAWAY_INPUT_CAP or yield_ratio < 0.0035 or bloat_frac >= 0.45:
+            return "D"
+        if total_in > LEAN_RUN_INPUT_BUDGET or yield_ratio < 0.0055 or bloat_frac >= 0.30:
+            return "C"
+        if total_in > 450_000 or yield_ratio < 0.0080 or bloat_frac >= 0.15:
+            return "B"
+        if total_in <= 150_000 and bloat_frac < 0.05 and yield_ratio >= 0.0120 and avg_eff >= 0.0120:
+            return "A+"
+        if total_in <= LEAN_RUN_INPUT_BUDGET and yield_ratio >= 0.0080:
+            return "A"
+        return "B"
 
     if yield_ratio < 0.025 or bloat_frac >= 0.55:
         return "F"
@@ -503,6 +539,8 @@ def workload_verification_badge(sheet: DynoRunSheet) -> str:
     short = short_workload_verification_hash(full) if full else "unknown"
     if full and full == CANONICAL_WORKLOAD_VERIFICATION_HASH:
         return f"🔒 VERIFIED CANONICAL WORKLOAD [{short}]"
+    if full and full == CANONICAL_MCP_WORKLOAD_VERIFICATION_HASH:
+        return f"🔒 VERIFIED CANONICAL MCP WORKLOAD [{short}]"
     if full:
         return f"🔒 CUSTOM WORKLOAD [{short}]"
     return "🔒 WORKLOAD UNVERIFIED"
@@ -554,11 +592,22 @@ def _sheet_summary_row(label: str, sheet: DynoRunSheet) -> dict[str, str]:
         score = calculate_polyscore(torque, grade, thermal_multiplier_override=thermal_mult)
     w_hash = sheet.workload_verification_hash or "n/a"
     invariant_mode = str(sheet.metadata.get("invariant_mode", "baseline"))
+    track = str(sheet.metadata.get("track", "sql"))
+    tag = str(sheet.metadata.get("tag") or "")
+    pt_stats = sheet.metadata.get("payload_transform")
+    pt_summary = (
+        f"{pt_stats.get('reduction_pct', 0.0):.1f}% saved ({pt_stats.get('calls', 0)} calls)"
+        if isinstance(pt_stats, dict)
+        else "stock (none)"
+    )
     total_retries, total_cascading, total_recovery_tokens, clean_recoveries, turns_with_failures, first_drop = _recovery_totals(sheet)
     base_tokens = max(1, (total_in + total_out) - total_recovery_tokens)
     overhead_pct = (total_recovery_tokens / base_tokens) * 100.0 if total_recovery_tokens > 0 else 0.0
     return {
         "label": label,
+        "track": track,
+        "tag": tag,
+        "payload_transform": pt_summary,
         "model": f"{sheet.provider}/{sheet.model}",
         "polyscore": str(score),
         "structural_torque": str(torque),
@@ -700,7 +749,7 @@ def _autopsy_markdown(sheet: DynoRunSheet) -> str:
         {noise.strip()}
         ```
 
-        ### Unified SQL diff
+        ### Unified {autopsy.artifact_label} diff
 
         ```diff
         {diff.strip()}
@@ -758,7 +807,10 @@ def export_markdown_report(
     ]
 
     if compare_sheet is not None:
-        row_b = _sheet_summary_row("Run B", compare_sheet)
+        label_a = str(sheet.metadata.get("tag") or "Run A")
+        label_b = str(compare_sheet.metadata.get("tag") or "Run B")
+        row_a = _sheet_summary_row(label_a, sheet)
+        row_b = _sheet_summary_row(label_b, compare_sheet)
         curve_a = _ascii_token_curve([t.input_tokens for t in sheet.turns])
         curve_b = _ascii_token_curve([t.input_tokens for t in compare_sheet.turns])
         sections.extend(
@@ -766,24 +818,31 @@ def export_markdown_report(
                 "",
                 "## Head-to-head comparison",
                 "",
-                "| Metric | Run A | Run B |",
+                f"| Metric | {label_a} | {label_b} |",
                 "| --- | --- | --- |",
-                f"| Model | `{row['model']}` | `{row_b['model']}` |",
-                f"| Load | `{row['load']}` | `{row_b['load']}` |",
-                f"| Invariant mode | `{row['invariant_mode']}` | `{row_b['invariant_mode']}` |",
-                f"| PolyScore | **{row['polyscore']}** | **{row_b['polyscore']}** |",
-                f"| Turns | {row['turns']} | {row_b['turns']} |",
-                f"| First unassisted drop | {row['first_unassisted_drop']} | {row_b['first_unassisted_drop']} |",
-                f"| Terminal drift turn | {row['drift_turn']} | {row_b['drift_turn']} |",
-                f"| Repair retries | {row['total_retries']} | {row_b['total_retries']} |",
-                f"| Cascading regressions | {row['cascading_regressions']} | {row_b['cascading_regressions']} |",
-                f"| Recovery overhead | {row['recovery_tokens']} | {row_b['recovery_tokens']} |",
-                f"| Input tokens | {row['input_tokens']} | {row_b['input_tokens']} |",
-                f"| Final cost | {row['final_cost']} | {row_b['final_cost']} |",
+                f"| Track | `{row_a['track']}` | `{row_b['track']}` |",
+                f"| Model | `{row_a['model']}` | `{row_b['model']}` |",
+                f"| Payload transform | `{row_a['payload_transform']}` | `{row_b['payload_transform']}` |",
+                f"| Load | `{row_a['load']}` | `{row_b['load']}` |",
+                f"| Invariant mode | `{row_a['invariant_mode']}` | `{row_b['invariant_mode']}` |",
+                f"| Workload hash | `{row_a['workload_hash']}` | `{row_b['workload_hash']}` |",
+                f"| PolyScore | **{row_a['polyscore']}** | **{row_b['polyscore']}** |",
+                f"| Structural Torque | {row_a['structural_torque']} | {row_b['structural_torque']} |",
+                f"| Thermal Grade | {row_a['thermal_grade']} (x{row_a['thermal_multiplier']}) | {row_b['thermal_grade']} (x{row_b['thermal_multiplier']}) |",
+                f"| Turns | {row_a['turns']} | {row_b['turns']} |",
+                f"| First unassisted drop | {row_a['first_unassisted_drop']} | {row_b['first_unassisted_drop']} |",
+                f"| Terminal drift turn | {row_a['drift_turn']} | {row_b['drift_turn']} |",
+                f"| Repair retries | {row_a['total_retries']} | {row_b['total_retries']} |",
+                f"| Cascading regressions | {row_a['cascading_regressions']} | {row_b['cascading_regressions']} |",
+                f"| Recovery overhead | {row_a['recovery_tokens']} | {row_b['recovery_tokens']} |",
+                f"| Input tokens | {row_a['input_tokens']} | {row_b['input_tokens']} |",
+                f"| Output tokens | {row_a['output_tokens']} | {row_b['output_tokens']} |",
+                f"| BSFC (in/out) | {row_a['token_multiplier']} | {row_b['token_multiplier']} |",
+                f"| Final cost | {row_a['final_cost']} | {row_b['final_cost']} |",
                 "",
                 "```text",
-                f"A: {curve_a}",
-                f"B: {curve_b}",
+                f"A ({label_a}): {curve_a}",
+                f"B ({label_b}): {curve_b}",
                 "```",
             ]
         )
@@ -857,6 +916,16 @@ def render_summary(sheet: DynoRunSheet, console: Console | None = None) -> None:
     hero.append(verify_badge, style="cyan")
     polyscore_hero = Panel(hero, border_style="bright_green", padding=(1, 2))
 
+    track = str(sheet.metadata.get("track", "sql"))
+    summary.add_row("Track", track)
+    if track == "mcp":
+        summary.add_row("Tool protocol", str(sheet.metadata.get("tool_protocol", "native")))
+    pt_stats = sheet.metadata.get("payload_transform")
+    if isinstance(pt_stats, dict):
+        summary.add_row(
+            "Payload transform",
+            f"{pt_stats.get('reduction_pct', 0.0):.1f}% saved ({pt_stats.get('transformed_chars', 0):,}/{pt_stats.get('raw_chars', 0):,} chars)",
+        )
     summary.add_row("Eddy-Current load", str(load_stage))
     summary.add_row("Provider / Model", f"{sheet.provider} / {sheet.model}")
     summary.add_row("Turns completed", str(len(turns)))
@@ -1114,7 +1183,14 @@ def export_html_dyno_chart(
         else calculate_polyscore(torque, grade, thermal_multiplier_override=thermal_mult)
     )
     verify_badge = workload_verification_badge(sheet)
-    hero_subtext = f"Torque {torque} · Thermal {grade} ({thermal_mult:.2f}x) · Load {load_stage} · Mode {invariant_mode}"
+    track = str(sheet.metadata.get("track", "sql"))
+    pt_stats = sheet.metadata.get("payload_transform")
+    pt_kpi = (
+        f'<div class="kpi"><label>Payload Transform</label><strong>{pt_stats.get("reduction_pct", 0.0):.1f}% saved ({pt_stats.get("transformed_chars", 0):,}/{pt_stats.get("raw_chars", 0):,} chars)</strong></div>'
+        if isinstance(pt_stats, dict)
+        else ""
+    )
+    hero_subtext = f"Track {track.upper()} · Torque {torque} · Thermal {grade} ({thermal_mult:.2f}x) · Load {load_stage} · Mode {invariant_mode}"
 
     drift_turn_js = "null" if drift_turn is None else str(drift_turn)
 
@@ -1252,6 +1328,7 @@ def export_html_dyno_chart(
       <div class="kpi"><label>Load Stage</label><strong>{load_stage}</strong></div>
       <div class="kpi"><label>Invariant Mode</label><strong>{invariant_mode}</strong></div>
       <div class="kpi"><label>Model</label><strong>{sheet.provider}/{sheet.model}</strong></div>
+      {pt_kpi}
       <div class="kpi"><label>First Unassisted Drop</label><strong>{f"Turn {first_unassisted_drop}" if first_unassisted_drop else "none"}</strong></div>
       <div class="kpi"><label>Terminal Drift Turn</label><strong>{f"Turn {drift_turn}" if drift_turn else "none"}</strong></div>
       <div class="kpi"><label>Total Repair Retries</label><strong>{total_retries} ({clean_recoveries}/{turns_with_failures} clean)</strong></div>
@@ -1314,6 +1391,17 @@ def export_html_dyno_chart(
       return '#3fb950';
     }});
     const pointRadii = labels.map((_, idx) => (repairAttempts[idx] > 0 || cascadingBreaks[idx] > 0 ? 7 : 3));
+    const lastTurnIdx = Math.max(labels.length - 1, 0);
+    const nearRightEdge = (idx) => lastTurnIdx > 0 && idx >= Math.ceil(lastTurnIdx * 0.85);
+    const drawVLineLabel = (ctx2, text, x, y, idx, {{ font = '11px sans-serif', color = '#e6edf3' }} = {{}}) => {{
+      const flip = nearRightEdge(idx);
+      ctx2.font = font;
+      ctx2.fillStyle = color;
+      ctx2.textAlign = flip ? 'right' : 'left';
+      ctx2.textBaseline = 'alphabetic';
+      ctx2.fillText(text, flip ? x - 6 : x + 6, y);
+      ctx2.textAlign = 'left';
+    }};
     const driftCliffPlugin = {{
       id: 'driftCliff',
       afterDraw(chart) {{
@@ -1331,12 +1419,11 @@ def export_html_dyno_chart(
             ctx2.lineTo(rx, bottom);
             ctx2.stroke();
             ctx2.setLineDash([]);
-            ctx2.fillStyle = cascadingBreaks[idx] > 0 ? '#ff7b72' : '#f0883e';
-            ctx2.font = '11px sans-serif';
             const tag = cascadingBreaks[idx] > 0
               ? `T${{lbl}}: ${{repairAttempts[idx]}}R / ${{cascadingBreaks[idx]}}C`
               : `T${{lbl}}: ${{repairAttempts[idx]}}R clean`;
-            ctx2.fillText(tag, rx + 4, top + 28);
+            const tagColor = cascadingBreaks[idx] > 0 ? '#ff7b72' : '#f0883e';
+            drawVLineLabel(ctx2, tag, rx, top + 28, idx, {{ font: '11px sans-serif', color: tagColor }});
           }}
         }});
         if (driftTurn !== null) {{
@@ -1349,9 +1436,14 @@ def export_html_dyno_chart(
             ctx2.moveTo(x, top);
             ctx2.lineTo(x, bottom);
             ctx2.stroke();
-            ctx2.fillStyle = '#ff4d4f';
-            ctx2.font = '12px sans-serif';
-            ctx2.fillText('Drift Cliff T' + driftTurn, x + 6, top + 14);
+            drawVLineLabel(
+              ctx2,
+              'Drift Cliff T' + driftTurn,
+              x,
+              top + 14,
+              idx,
+              {{ font: '12px sans-serif', color: '#ff4d4f' }},
+            );
           }}
         }}
         ctx2.restore();
@@ -1529,3 +1621,148 @@ def export_html_dyno_chart(
 </html>"""
     out_path.write_text(html_doc, encoding="utf-8")
     return out_path
+
+
+def export_html_compare_chart(
+    sheet_a: DynoRunSheet,
+    sheet_b: DynoRunSheet,
+    results_dir: str | Path = "results",
+) -> Path:
+    """Export a side-by-side dark-mode Chart.js HTML comparison dashboard for two runs."""
+    from html import escape
+
+    out_dir = Path(results_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    out_path = out_dir / f"dyno_compare_{stamp}.html"
+
+    label_a = str(sheet_a.metadata.get("tag") or f"Run A ({sheet_a.provider}/{sheet_a.model})")
+    label_b = str(sheet_b.metadata.get("tag") or f"Run B ({sheet_b.provider}/{sheet_b.model})")
+    row_a = _sheet_summary_row(label_a, sheet_a)
+    row_b = _sheet_summary_row(label_b, sheet_b)
+
+    max_turns = max(
+        max((t.turn for t in sheet_a.turns), default=0),
+        max((t.turn for t in sheet_b.turns), default=0),
+    )
+    labels = [str(i) for i in range(1, max_turns + 1)]
+
+    def _align_series(sheet: DynoRunSheet, values: list[Any]) -> list[Any]:
+        by_turn = {t.turn: v for t, v in zip(sheet.turns, values)}
+        return [by_turn.get(i, None) for i in range(1, max_turns + 1)]
+
+    torque_a = _align_series(sheet_a, _cumulative_torque_series(sheet_a))
+    torque_b = _align_series(sheet_b, _cumulative_torque_series(sheet_b))
+    in_a = _align_series(sheet_a, [t.input_tokens for t in sheet_a.turns])
+    in_b = _align_series(sheet_b, [t.input_tokens for t in sheet_b.turns])
+    churn_a = _align_series(sheet_a, [t.collateral_churn_chars for t in sheet_a.turns])
+    churn_b = _align_series(sheet_b, [t.collateral_churn_chars for t in sheet_b.turns])
+
+    html_doc = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Polydyno Head-to-Head Compare — {escape(label_a)} vs {escape(label_b)}</title>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+  <style>
+    :root {{ --bg: #0d1117; --panel: #161b22; --border: #30363d; --text: #e6edf3; --muted: #8b949e; }}
+    body {{ margin: 0; padding: 24px; background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }}
+    .wrap {{ max-width: 1200px; margin: 0 auto; }}
+    h1 {{ margin: 0 0 8px; font-size: 1.4rem; }}
+    .sub {{ color: var(--muted); margin-bottom: 18px; font-size: 0.9rem; }}
+    .grid {{ display: grid; grid-template-columns: repeat(2, 1fr); gap: 14px; margin-bottom: 18px; }}
+    .card {{ background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }}
+    .score {{ font-size: 2rem; font-weight: 800; margin: 4px 0; }}
+    .a {{ color: #58a6ff; }}
+    .b {{ color: #3fb950; }}
+    .meta {{ color: var(--muted); font-size: 0.85rem; line-height: 1.5; }}
+    .panel {{ background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px; margin-bottom: 18px; }}
+    canvas {{ max-height: 360px; }}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>🏎️ Polydyno Head-to-Head Comparison</h1>
+    <div class="sub">{escape(workload_verification_badge(sheet_a))} · vs · {escape(workload_verification_badge(sheet_b))}</div>
+    <div class="grid">
+      <div class="card">
+        <div class="a"><strong>A: {escape(label_a)}</strong></div>
+        <div class="score a">{escape(row_a['polyscore'])} / 1000</div>
+        <div class="meta">
+          Track: {escape(row_a['track'])} · Mode: {escape(row_a['invariant_mode'])} · Load: {escape(row_a['load'])}<br/>
+          Torque: {escape(row_a['structural_torque'])} · Thermal: {escape(row_a['thermal_grade'])} (x{escape(row_a['thermal_multiplier'])})<br/>
+          Input: {escape(row_a['input_tokens'])} · BSFC: {escape(row_a['token_multiplier'])} · Transform: {escape(row_a['payload_transform'])}<br/>
+          First Drop: {escape(row_a['first_unassisted_drop'])} · Drift: {escape(row_a['drift_turn'])} · Retries: {escape(row_a['total_retries'])} · Cost: {escape(row_a['final_cost'])}
+        </div>
+      </div>
+      <div class="card">
+        <div class="b"><strong>B: {escape(label_b)}</strong></div>
+        <div class="score b">{escape(row_b['polyscore'])} / 1000</div>
+        <div class="meta">
+          Track: {escape(row_b['track'])} · Mode: {escape(row_b['invariant_mode'])} · Load: {escape(row_b['load'])}<br/>
+          Torque: {escape(row_b['structural_torque'])} · Thermal: {escape(row_b['thermal_grade'])} (x{escape(row_b['thermal_multiplier'])})<br/>
+          Input: {escape(row_b['input_tokens'])} · BSFC: {escape(row_b['token_multiplier'])} · Transform: {escape(row_b['payload_transform'])}<br/>
+          First Drop: {escape(row_b['first_unassisted_drop'])} · Drift: {escape(row_b['drift_turn'])} · Retries: {escape(row_b['total_retries'])} · Cost: {escape(row_b['final_cost'])}
+        </div>
+      </div>
+    </div>
+    <div class="panel">
+      <h2 style="margin-top:0;font-size:1rem;">⚡ Structural Torque Comparison (A vs B)</h2>
+      <canvas id="cmpTorque"></canvas>
+    </div>
+    <div class="panel">
+      <h2 style="margin-top:0;font-size:1rem;">🔥 Input Token Burn &amp; Collateral Churn (A vs B)</h2>
+      <canvas id="cmpTokens"></canvas>
+    </div>
+  </div>
+  <script>
+    const labels = {labels!r};
+    new Chart(document.getElementById('cmpTorque'), {{
+      type: 'line',
+      data: {{
+        labels,
+        datasets: [
+          {{ label: {label_a!r} + ' Torque', data: {torque_a!r}, borderColor: '#58a6ff', backgroundColor: 'rgba(88,166,255,0.12)', tension: 0.2 }},
+          {{ label: {label_b!r} + ' Torque', data: {torque_b!r}, borderColor: '#3fb950', backgroundColor: 'rgba(63,185,80,0.12)', tension: 0.2 }},
+        ]
+      }},
+      options: {{ responsive: true, scales: {{ y: {{ min: 0, max: 1000, grid: {{ color: '#21262d' }} }}, x: {{ grid: {{ color: '#21262d' }} }} }} }}
+    }});
+    new Chart(document.getElementById('cmpTokens'), {{
+      type: 'line',
+      data: {{
+        labels,
+        datasets: [
+          {{ label: {label_a!r} + ' Input Tokens', data: {in_a!r}, borderColor: '#58a6ff', yAxisID: 'y', tension: 0.2 }},
+          {{ label: {label_b!r} + ' Input Tokens', data: {in_b!r}, borderColor: '#3fb950', yAxisID: 'y', tension: 0.2 }},
+          {{ label: {label_a!r} + ' Churn (chars)', data: {churn_a!r}, borderColor: '#f0883e', borderDash: [4,4], yAxisID: 'y1', tension: 0.2 }},
+          {{ label: {label_b!r} + ' Churn (chars)', data: {churn_b!r}, borderColor: '#ff7b72', borderDash: [4,4], yAxisID: 'y1', tension: 0.2 }},
+        ]
+      }},
+      options: {{
+        responsive: true,
+        scales: {{
+          y: {{ position: 'left', grid: {{ color: '#21262d' }} }},
+          y1: {{ position: 'right', grid: {{ drawOnChartArea: false }} }},
+          x: {{ grid: {{ color: '#21262d' }} }}
+        }}
+      }}
+    }});
+  </script>
+</body>
+</html>
+"""
+    out_path.write_text(html_doc, encoding="utf-8")
+    return out_path
+
+
+def export_html_compare_chart_from_paths(
+    sheet_a_path: str | Path,
+    sheet_b_path: str | Path,
+    results_dir: str | Path = "results",
+) -> Path:
+    return export_html_compare_chart(
+        load_dyno_sheet(sheet_a_path),
+        load_dyno_sheet(sheet_b_path),
+        results_dir=results_dir,
+    )

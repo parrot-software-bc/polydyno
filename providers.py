@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
 import os
 import ssl
+import subprocess
 import time
 import urllib.error
 import urllib.request
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 from dotenv import load_dotenv
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 load_dotenv()
 
@@ -85,6 +87,17 @@ def _openai_uses_max_completion_tokens(model: str) -> bool:
     return "reasoning" in lowered
 
 
+ToolProtocol = Literal["native", "json-block"]
+
+
+class ToolCall(BaseModel):
+    name: str
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    call_id: str | None = None
+    raw_arguments: str | None = None
+    parse_error: str | None = None
+
+
 class TurnCompletion(BaseModel):
     assistant_text: str
     latency_ms: float
@@ -93,10 +106,149 @@ class TurnCompletion(BaseModel):
     cached_input_tokens: int = 0
     turn_cost_usd: float
     cumulative_cost_usd: float
+    tool_calls: list[ToolCall] = Field(default_factory=list)
+    raw_assistant_message: dict[str, Any] | None = None
+
+
+def _is_python_callable_spec(spec: str) -> bool:
+    if ":" not in spec or any(ch.isspace() for ch in spec):
+        return False
+    mod_name, _, attr_name = spec.partition(":")
+    if not mod_name or not attr_name:
+        return False
+    return all(part.isidentifier() for part in mod_name.split(".")) and attr_name.isidentifier()
+
+
+def _serialized_char_len(payload: Any) -> int:
+    if isinstance(payload, str):
+        return len(payload)
+    return len(json.dumps(payload, separators=(",", ":"), ensure_ascii=False))
+
+
+class PayloadTransformer:
+    """Optional stock-vs-trimmed payload transform hook for both SQL and MCP tracks.
+
+    Accepts either:
+    - Python callable spec: ``pkg.module:transform_fn``
+    - Shell/subprocess command: e.g. ``python trim_hook.py`` (reads JSON envelope on stdin,
+      writes transformed JSON envelope or transformed payload JSON to stdout).
+    """
+
+    def __init__(self, spec: str) -> None:
+        self.spec = spec.strip()
+        self._callable: Callable[[dict[str, Any]], Any] | None = None
+        if _is_python_callable_spec(self.spec):
+            mod_name, _, attr_name = self.spec.partition(":")
+            mod = importlib.import_module(mod_name)
+            fn = getattr(mod, attr_name, None)
+            if not callable(fn):
+                raise RuntimeError(f"Payload transform '{self.spec}' is not callable.")
+            self._callable = fn
+        self.calls: int = 0
+        self.raw_chars: int = 0
+        self.transformed_chars: int = 0
+
+    def transform(
+        self,
+        payload: Any,
+        *,
+        stage: str,
+        track: str,
+        turn: int,
+    ) -> Any:
+        raw_len = _serialized_char_len(payload)
+        envelope: dict[str, Any] = {
+            "stage": stage,
+            "track": track,
+            "turn": turn,
+            "payload": payload,
+        }
+        if self._callable is not None:
+            result = self._callable(envelope)
+        else:
+            proc = subprocess.run(
+                self.spec,
+                input=json.dumps(envelope, ensure_ascii=False),
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                capture_output=True,
+                shell=True,
+                check=False,
+                timeout=30,
+            )
+            if proc.returncode != 0:
+                stderr = (proc.stderr or "").strip()[:400]
+                raise RuntimeError(
+                    f"Payload transform command exited {proc.returncode}: {stderr or '(no stderr)'}"
+                )
+            stdout = (proc.stdout or "").strip()
+            if not stdout:
+                result = payload
+            else:
+                try:
+                    result = json.loads(stdout)
+                except json.JSONDecodeError:
+                    # Allow plain-text stdout transforms when input payload was text
+                    result = stdout if isinstance(payload, str) else payload
+
+        if isinstance(result, dict) and "payload" in result and set(result.keys()) <= {"stage", "track", "turn", "payload"}:
+            out_payload = result["payload"]
+        else:
+            out_payload = result
+
+        out_len = _serialized_char_len(out_payload)
+        self.calls += 1
+        self.raw_chars += raw_len
+        self.transformed_chars += out_len
+        return out_payload
+
+    def stats(self) -> dict[str, Any]:
+        saved = self.raw_chars - self.transformed_chars
+        ratio = (self.transformed_chars / self.raw_chars) if self.raw_chars > 0 else 1.0
+        reduction_pct = (1.0 - ratio) * 100.0
+        return {
+            "spec": self.spec,
+            "calls": self.calls,
+            "raw_chars": self.raw_chars,
+            "transformed_chars": self.transformed_chars,
+            "saved_chars": saved,
+            "compression_ratio": round(ratio, 4),
+            "reduction_pct": round(reduction_pct, 2),
+        }
+
+
+def manifest_to_anthropic_tools(manifest: dict[str, Any]) -> list[dict[str, Any]]:
+    tools: list[dict[str, Any]] = []
+    for item in manifest.get("tools") or []:
+        tools.append(
+            {
+                "name": item["name"],
+                "description": item.get("description", ""),
+                "input_schema": item.get("inputSchema") or {"type": "object", "properties": {}},
+            }
+        )
+    return tools
+
+
+def manifest_to_openai_tools(manifest: dict[str, Any]) -> list[dict[str, Any]]:
+    tools: list[dict[str, Any]] = []
+    for item in manifest.get("tools") or []:
+        tools.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": item["name"],
+                    "description": item.get("description", ""),
+                    "parameters": item.get("inputSchema") or {"type": "object", "properties": {}},
+                },
+            }
+        )
+    return tools
 
 
 class LLMRunner:
-    """Unified Anthropic / OpenAI-compatible runner with unbounded message history."""
+    """Unified Anthropic / OpenAI-compatible runner with unbounded message history and optional native tools."""
 
     def __init__(
         self,
@@ -105,6 +257,10 @@ class LLMRunner:
         system_prompt: str | None = None,
         max_output_tokens: int = 8192,
         base_url: str | None = None,
+        *,
+        anthropic_base_url: str | None = None,
+        tool_manifest: dict[str, Any] | None = None,
+        tool_protocol: ToolProtocol = "native",
     ) -> None:
         self.provider = provider
         self.model = model or DEFAULT_MODELS[provider]
@@ -114,7 +270,12 @@ class LLMRunner:
         )
         self.max_output_tokens = max_output_tokens
         self.base_url = base_url or os.environ.get("OPENAI_BASE_URL") or None
-        self.messages: list[dict[str, str]] = []
+        self.anthropic_base_url = (
+            anthropic_base_url or os.environ.get("ANTHROPIC_BASE_URL") or None
+        )
+        self.tool_manifest = tool_manifest
+        self.tool_protocol: ToolProtocol = tool_protocol
+        self.messages: list[dict[str, Any]] = []
         self.cumulative_cost_usd: float = 0.0
 
     def _pricing(self) -> tuple[float, float]:
@@ -136,9 +297,11 @@ class LLMRunner:
             + (output_tokens / 1_000_000) * out_rate
         )
 
-    def _call_anthropic(self) -> tuple[str, int, int, int]:
+    def _call_anthropic(
+        self,
+    ) -> tuple[str, int, int, int, list[ToolCall], dict[str, Any]]:
         api_key = os.environ.get("ANTHROPIC_API_KEY")
-        if not api_key:
+        if not api_key and not self.anthropic_base_url:
             raise RuntimeError("ANTHROPIC_API_KEY is required for live Anthropic runs.")
         payload: dict[str, Any] = {
             "model": self.model,
@@ -147,32 +310,69 @@ class LLMRunner:
         }
         if self.system_prompt:
             payload["system"] = self.system_prompt
-        data = _post_json(
-            "https://api.anthropic.com/v1/messages",
-            payload,
-            {
-                "x-api-key": api_key,
-                "anthropic-version": ANTHROPIC_VERSION,
-                "content-type": "application/json",
-            },
-        )
-        parts = [
-            block.get("text", "")
-            for block in data.get("content") or []
-            if isinstance(block, dict) and block.get("type") == "text"
-        ]
+        if self.tool_manifest and self.tool_protocol == "native":
+            payload["tools"] = manifest_to_anthropic_tools(self.tool_manifest)
+
+        root = (self.anthropic_base_url or "https://api.anthropic.com").rstrip("/")
+        headers: dict[str, str] = {
+            "anthropic-version": ANTHROPIC_VERSION,
+            "content-type": "application/json",
+        }
+        if api_key and api_key.strip() and api_key.strip().upper() != "EMPTY":
+            headers["x-api-key"] = api_key.strip()
+
+        data = _post_json(f"{root}/v1/messages", payload, headers)
+        raw_content = data.get("content") or []
+        parts: list[str] = []
+        tool_calls: list[ToolCall] = []
+        for block in raw_content:
+            if not isinstance(block, dict):
+                continue
+            btype = block.get("type")
+            if btype == "text":
+                parts.append(block.get("text", ""))
+            elif btype == "tool_use":
+                raw_inp = block.get("input")
+                if isinstance(raw_inp, dict):
+                    tool_calls.append(
+                        ToolCall(
+                            name=str(block.get("name") or ""),
+                            arguments=raw_inp,
+                            call_id=str(block.get("id") or ""),
+                        )
+                    )
+                else:
+                    tool_calls.append(
+                        ToolCall(
+                            name=str(block.get("name") or ""),
+                            arguments={},
+                            call_id=str(block.get("id") or ""),
+                            raw_arguments=str(raw_inp),
+                            parse_error="Anthropic tool_use input was not a JSON object.",
+                        )
+                    )
+        assistant_text = "".join(parts)
+        if tool_calls:
+            assistant_msg: dict[str, Any] = {"role": "assistant", "content": raw_content}
+        else:
+            assistant_msg = {"role": "assistant", "content": assistant_text}
+
         usage = data.get("usage") or {}
         cached = int(usage.get("cache_read_input_tokens") or 0)
         if not cached:
             cached = int(usage.get("cache_creation_input_tokens") or 0)
         return (
-            "".join(parts),
+            assistant_text,
             int(usage.get("input_tokens") or 0),
             int(usage.get("output_tokens") or 0),
             cached,
+            tool_calls,
+            assistant_msg,
         )
 
-    def _call_openai(self) -> tuple[str, int, int, int]:
+    def _call_openai(
+        self,
+    ) -> tuple[str, int, int, int, list[ToolCall], dict[str, Any]]:
         if self.base_url:
             api_key = os.environ.get("OPENAI_API_KEY", "EMPTY")
         else:
@@ -181,7 +381,7 @@ class LLMRunner:
                 raise RuntimeError("OPENAI_API_KEY is required for live OpenAI-compatible runs.")
 
         root = (self.base_url or "https://api.openai.com/v1").rstrip("/")
-        messages: list[dict[str, str]] = []
+        messages: list[dict[str, Any]] = []
         if self.system_prompt:
             messages.append({"role": "system", "content": self.system_prompt})
         messages.extend(self.messages)
@@ -190,6 +390,10 @@ class LLMRunner:
             "model": self.model,
             "messages": messages,
         }
+        if self.tool_manifest and self.tool_protocol == "native":
+            payload["tools"] = manifest_to_openai_tools(self.tool_manifest)
+            payload["tool_choice"] = "auto"
+
         if _openai_uses_max_completion_tokens(self.model):
             payload["max_completion_tokens"] = self.max_output_tokens
         else:
@@ -211,6 +415,52 @@ class LLMRunner:
         else:
             text = str(content)
 
+        tool_calls: list[ToolCall] = []
+        raw_tcs = message.get("tool_calls") or []
+        for tc in raw_tcs:
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get("function") or {}
+            name = str(fn.get("name") or "")
+            raw_args = fn.get("arguments")
+            call_id = str(tc.get("id") or "")
+            if isinstance(raw_args, dict):
+                tool_calls.append(ToolCall(name=name, arguments=raw_args, call_id=call_id))
+            elif isinstance(raw_args, str):
+                try:
+                    parsed = json.loads(raw_args) if raw_args.strip() else {}
+                    if not isinstance(parsed, dict):
+                        raise ValueError("Tool arguments JSON must be an object.")
+                    tool_calls.append(
+                        ToolCall(
+                            name=name,
+                            arguments=parsed,
+                            call_id=call_id,
+                            raw_arguments=raw_args,
+                        )
+                    )
+                except Exception as exc:
+                    tool_calls.append(
+                        ToolCall(
+                            name=name,
+                            arguments={},
+                            call_id=call_id,
+                            raw_arguments=raw_args,
+                            parse_error=str(exc),
+                        )
+                    )
+            else:
+                tool_calls.append(ToolCall(name=name, arguments={}, call_id=call_id))
+
+        if tool_calls:
+            assistant_msg: dict[str, Any] = {
+                "role": "assistant",
+                "content": text or None,
+                "tool_calls": raw_tcs,
+            }
+        else:
+            assistant_msg = {"role": "assistant", "content": text}
+
         usage = data.get("usage") or {}
         details = usage.get("prompt_tokens_details") or {}
         if not isinstance(details, dict):
@@ -221,17 +471,33 @@ class LLMRunner:
             int(usage.get("prompt_tokens") or 0),
             int(usage.get("completion_tokens") or 0),
             cached,
+            tool_calls,
+            assistant_msg,
         )
 
     def run_turn(self, user_prompt: str) -> TurnCompletion:
         self.messages.append({"role": "user", "content": user_prompt})
         started = time.perf_counter()
         if self.provider == "anthropic":
-            assistant_text, input_tokens, output_tokens, cached_input_tokens = self._call_anthropic()
+            (
+                assistant_text,
+                input_tokens,
+                output_tokens,
+                cached_input_tokens,
+                tool_calls,
+                assistant_msg,
+            ) = self._call_anthropic()
         else:
-            assistant_text, input_tokens, output_tokens, cached_input_tokens = self._call_openai()
+            (
+                assistant_text,
+                input_tokens,
+                output_tokens,
+                cached_input_tokens,
+                tool_calls,
+                assistant_msg,
+            ) = self._call_openai()
         latency_ms = (time.perf_counter() - started) * 1000.0
-        self.messages.append({"role": "assistant", "content": assistant_text})
+        self.messages.append(assistant_msg)
         turn_cost = self._compute_cost_usd(input_tokens, output_tokens, cached_input_tokens)
         self.cumulative_cost_usd += turn_cost
         return TurnCompletion(
@@ -242,18 +508,108 @@ class LLMRunner:
             cached_input_tokens=cached_input_tokens,
             turn_cost_usd=turn_cost,
             cumulative_cost_usd=self.cumulative_cost_usd,
+            tool_calls=tool_calls,
+            raw_assistant_message=assistant_msg,
         )
 
     def run_repair_attempt(self, feedback_prompt: str, retry_attempt: int) -> TurnCompletion:
         """Execute a closed-loop self-repair turn on the live LLM."""
         _ = retry_attempt
+        # If the previous message contained native tool_calls, supply synthetic rejection
+        # tool_result(s) so OpenAI/Anthropic APIs accept the repair feedback message cleanly.
+        if self.tool_protocol == "native" and self.messages:
+            last = self.messages[-1]
+            if self.provider == "openai" and last.get("tool_calls"):
+                for tc in last["tool_calls"]:
+                    self.messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc.get("id", "rejected"),
+                            "content": json.dumps(
+                                {"status": "rejected_by_precommit_gate", "committed": False}
+                            ),
+                        }
+                    )
+            elif self.provider == "anthropic" and isinstance(last.get("content"), list):
+                tool_use_blocks = [b for b in last["content"] if isinstance(b, dict) and b.get("type") == "tool_use"]
+                if tool_use_blocks:
+                    self.messages.append(
+                        {
+                            "role": "user",
+                            "content": [
+                                {
+                                    "type": "tool_result",
+                                    "tool_use_id": b.get("id", "rejected"),
+                                    "is_error": True,
+                                    "content": json.dumps(
+                                        {"status": "rejected_by_precommit_gate", "committed": False}
+                                    ),
+                                }
+                                for b in tool_use_blocks
+                            ],
+                        }
+                    )
         return self.run_turn(feedback_prompt)
 
-    def commit_turn_messages(self, snapshot_len: int, user_prompt: str, final_assistant_text: str) -> None:
-        """Rebase turn history to the committed (user_prompt, final_assistant_text) exchange."""
+    def append_tool_result(
+        self,
+        tool_calls: list[ToolCall],
+        tool_result_payload: Any,
+    ) -> None:
+        """Append a deterministic tool-response payload back into conversation history."""
+        serialized = (
+            tool_result_payload
+            if isinstance(tool_result_payload, str)
+            else json.dumps(tool_result_payload, ensure_ascii=False)
+        )
+        if self.tool_protocol == "native" and tool_calls:
+            if self.provider == "openai":
+                for tc in tool_calls:
+                    self.messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc.call_id or "call_0",
+                            "content": serialized,
+                        }
+                    )
+                return
+            if self.provider == "anthropic":
+                self.messages.append(
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": tc.call_id or "toolu_0",
+                                "content": serialized,
+                            }
+                            for tc in tool_calls
+                        ],
+                    }
+                )
+                return
+        self.messages.append(
+            {
+                "role": "user",
+                "content": f"[TOOL_RESPONSE]\n```json\n{serialized}\n```",
+            }
+        )
+
+    def commit_turn_messages(
+        self,
+        snapshot_len: int,
+        user_prompt: str,
+        final_assistant_text: str,
+        *,
+        final_assistant_message: dict[str, Any] | None = None,
+    ) -> None:
+        """Rebase turn history to the committed (user_prompt, assistant) exchange."""
         del self.messages[snapshot_len:]
         self.messages.append({"role": "user", "content": user_prompt})
-        self.messages.append({"role": "assistant", "content": final_assistant_text})
+        if final_assistant_message is not None:
+            self.messages.append(final_assistant_message)
+        else:
+            self.messages.append({"role": "assistant", "content": final_assistant_text})
 
 
 def _token_estimate(text: str) -> int:
@@ -315,19 +671,71 @@ class SimulatedRunner:
         load_stage: str = "stage2",
         invariant_mode: str = "baseline",
         max_retries: int = 0,
+        *,
+        track: Literal["sql", "mcp"] = "sql",
+        tool_protocol: ToolProtocol = "json-block",
     ) -> None:
         self.system_prompt = system_prompt or "simulated"
         self.load_stage = load_stage
         self.invariant_mode = invariant_mode
         self.max_retries = max_retries
-        self.messages: list[dict[str, str]] = []
+        self.track: Literal["sql", "mcp"] = track
+        self.tool_protocol: ToolProtocol = tool_protocol
+        self.messages: list[dict[str, Any]] = []
         self.cumulative_cost_usd: float = 0.0
         self._turn: int = 0
+
+    def _run_mcp_sim_turn(self, turn: int, retry_attempt: int) -> tuple[str, list[ToolCall]]:
+        from mcp_workload import generate_simulated_mcp_call
+
+        tool_name, args, note = generate_simulated_mcp_call(
+            turn,
+            invariant_mode=self.invariant_mode,  # type: ignore[arg-type]
+            retry_attempt=retry_attempt,
+            max_retries=self.max_retries,
+        )
+        call_payload = json.dumps({"tool": tool_name, "arguments": args}, indent=2, sort_keys=True)
+        call_id = f"sim_call_{turn:02d}_{retry_attempt}"
+        tc = ToolCall(name=tool_name, arguments=args, call_id=call_id, raw_arguments=json.dumps(args))
+        if self.tool_protocol == "native":
+            return note, [tc]
+        assistant_text = f"{note}\n```json\n{call_payload}\n```"
+        return assistant_text, [tc]
 
     def run_turn(self, user_prompt: str) -> TurnCompletion:
         self._turn += 1
         turn = self._turn
         self.messages.append({"role": "user", "content": user_prompt})
+
+        if self.track == "mcp":
+            assistant_text, tool_calls = self._run_mcp_sim_turn(turn, retry_attempt=0)
+            serialized_call = json.dumps(
+                {"tool": tool_calls[0].name, "arguments": tool_calls[0].arguments},
+                sort_keys=True,
+            )
+            self.messages.append({"role": "assistant", "content": assistant_text or serialized_call})
+            history_blob = "\n".join(f"{m['role']}:{m.get('content', '')}" for m in self.messages)
+            input_tokens = _token_estimate(history_blob) + _token_estimate(self.system_prompt)
+            output_blob = (
+                f"{assistant_text}\n{serialized_call}"
+                if self.tool_protocol == "native"
+                else assistant_text
+            )
+            output_tokens = _token_estimate(output_blob)
+            if self.invariant_mode == "prose-repeat":
+                input_tokens += turn * turn * 85 + (turn * 420)
+            cached_input_tokens = min(input_tokens // 5, 12_000) if turn > 3 else 0
+            latency_ms = _simulated_latency_ms(turn)
+            return TurnCompletion(
+                assistant_text=assistant_text,
+                latency_ms=latency_ms,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                cached_input_tokens=cached_input_tokens,
+                turn_cost_usd=0.0,
+                cumulative_cost_usd=0.0,
+                tool_calls=tool_calls if self.tool_protocol == "native" else [],
+            )
 
         assistant_text = _simulated_schema(
             turn,
@@ -366,8 +774,39 @@ class SimulatedRunner:
 
     def run_repair_attempt(self, feedback_prompt: str, retry_attempt: int) -> TurnCompletion:
         """Simulate a self-repair retry without advancing the canonical turn counter."""
-        _ = feedback_prompt
         turn = self._turn
+        if self.track == "mcp":
+            assistant_text, tool_calls = self._run_mcp_sim_turn(turn, retry_attempt=retry_attempt)
+            serialized_call = json.dumps(
+                {"tool": tool_calls[0].name, "arguments": tool_calls[0].arguments},
+                sort_keys=True,
+            )
+            history_blob = "\n".join(f"{m['role']}:{m.get('content', '')}" for m in self.messages)
+            input_tokens = (
+                _token_estimate(history_blob)
+                + _token_estimate(self.system_prompt)
+                + _token_estimate(feedback_prompt)
+            )
+            output_blob = (
+                f"{assistant_text}\n{serialized_call}"
+                if self.tool_protocol == "native"
+                else assistant_text
+            )
+            output_tokens = _token_estimate(output_blob)
+            cached_input_tokens = min(input_tokens // 5, 12_000) if turn > 3 else 0
+            latency_ms = _simulated_latency_ms(turn + retry_attempt)
+            return TurnCompletion(
+                assistant_text=assistant_text,
+                latency_ms=latency_ms,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                cached_input_tokens=cached_input_tokens,
+                turn_cost_usd=0.0,
+                cumulative_cost_usd=0.0,
+                tool_calls=tool_calls if self.tool_protocol == "native" else [],
+            )
+
+        _ = feedback_prompt
         assistant_text = _simulated_schema(
             turn,
             self.load_stage,
@@ -389,11 +828,34 @@ class SimulatedRunner:
             cumulative_cost_usd=0.0,
         )
 
-    def commit_turn_messages(self, snapshot_len: int, user_prompt: str, final_assistant_text: str) -> None:
+    def append_tool_result(
+        self,
+        tool_calls: list[ToolCall],
+        tool_result_payload: Any,
+    ) -> None:
+        _ = tool_calls
+        serialized = (
+            tool_result_payload
+            if isinstance(tool_result_payload, str)
+            else json.dumps(tool_result_payload, ensure_ascii=False)
+        )
+        self.messages.append({"role": "tool", "content": serialized})
+
+    def commit_turn_messages(
+        self,
+        snapshot_len: int,
+        user_prompt: str,
+        final_assistant_text: str,
+        *,
+        final_assistant_message: dict[str, Any] | None = None,
+    ) -> None:
         """Commit only the verified (or final) turn exchange to message history."""
         del self.messages[snapshot_len:]
         self.messages.append({"role": "user", "content": user_prompt})
-        self.messages.append({"role": "assistant", "content": final_assistant_text})
+        if final_assistant_message is not None:
+            self.messages.append(final_assistant_message)
+        else:
+            self.messages.append({"role": "assistant", "content": final_assistant_text})
 
 
 def runner_from_env(

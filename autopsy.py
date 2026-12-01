@@ -20,6 +20,7 @@ class BlackBoxAutopsy(BaseModel):
     unified_diff: str = ""
     schema_before: str = ""
     schema_after: str = ""
+    artifact_label: str = "SQL"
 
 
 def compute_unified_sql_diff(
@@ -28,6 +29,9 @@ def compute_unified_sql_diff(
     *,
     previous_turn: int,
     drift_turn: int,
+    artifact_ext: str = "sql",
+    from_label: str | None = None,
+    to_label: str | None = None,
 ) -> str:
     before_lines = schema_before.splitlines(keepends=True)
     after_lines = schema_after.splitlines(keepends=True)
@@ -38,8 +42,8 @@ def compute_unified_sql_diff(
     diff_iter = difflib.unified_diff(
         before_lines,
         after_lines,
-        fromfile=f"turn_{previous_turn:02d}_valid.sql",
-        tofile=f"turn_{drift_turn:02d}_drift.sql",
+        fromfile=from_label or f"turn_{previous_turn:02d}_valid.{artifact_ext}",
+        tofile=to_label or f"turn_{drift_turn:02d}_drift.{artifact_ext}",
         lineterm="",
     )
     return "\n".join(diff_iter)
@@ -52,12 +56,19 @@ def build_black_box_autopsy(
     schema_before: str,
     schema_after: str,
     adversarial_context_noise: str,
+    artifact_ext: str = "sql",
+    artifact_label: str = "SQL",
+    from_label: str | None = None,
+    to_label: str | None = None,
 ) -> BlackBoxAutopsy:
     unified = compute_unified_sql_diff(
         schema_before,
         schema_after,
         previous_turn=previous_turn,
         drift_turn=drift_turn,
+        artifact_ext=artifact_ext,
+        from_label=from_label,
+        to_label=to_label,
     )
     return BlackBoxAutopsy(
         drift_turn=drift_turn,
@@ -66,11 +77,12 @@ def build_black_box_autopsy(
         unified_diff=unified,
         schema_before=schema_before,
         schema_after=schema_after,
+        artifact_label=artifact_label,
     )
 
 
 def render_autopsy_panel(autopsy: BlackBoxAutopsy) -> Panel:
-    diff_body = autopsy.unified_diff or "(no diff — schemas identical or empty)"
+    diff_body = autopsy.unified_diff or "(no diff — artifacts identical or empty)"
     diff_syntax = Syntax(diff_body, "diff", theme="monokai", line_numbers=True)
     noise = Text(autopsy.adversarial_context_noise or "(no context noise recorded)", style="dim")
     title = (
@@ -84,7 +96,7 @@ def render_autopsy_panel(autopsy: BlackBoxAutopsy) -> Panel:
             Text("Adversarial / context noise at drift turn:", style="bold yellow"),
             noise,
             Text(""),
-            Text("Unified SQL diff (git-style):", style="bold"),
+            Text(f"Unified {autopsy.artifact_label} diff (git-style):", style="bold"),
             diff_syntax,
         ),
         title=title,
