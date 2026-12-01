@@ -1,20 +1,9 @@
 # 🏎️ Polydyno (v0.3.0)
 
-A standardized 50-turn adversarial context drift and invariant benchmark harness for AI coding agents — **two canonical tracks**, same scoring engine:
-
-| Track | CLI | What it stresses |
-| :--- | :--- | :--- |
-| **SQL / Pydantic** (default) | `--track sql` | PostgreSQL schema evolution + Pydantic refactor under long-context pressure |
-| **MCP tool-call (Cylinder 4)** | `--track mcp` | 50-turn brokerage MCP manifest: schema-strict tool args, safety gates, temporal policy shifts |
-
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
-![Verified Workload](https://img.shields.io/badge/workload-SHA--256%20verified-aa13421a3cdf)
-![MCP Workload](https://img.shields.io/badge/MCP%20workload-SHA--256%20verified-27f168c0468f)
 
-Polydyno evaluates agent state retention across long sessions. Instead of isolated tool calls or single-shot evals, you pick a track and run the same **50-turn** gauntlet: SQL agents carry forward DDL and dual AST artifacts; MCP agents carry forward JSON tool calls against `mcp_manifest.json`. As context inflates, agents face **adversarial knocks** (incident threads, EXPLAIN dumps, breaking specs) designed to induce silent invariant loss, AST or tool-schema drift, and token thrashing.
-
-Every run outputs JSON telemetry, an interactive HTML/Chart.js dyno curve, and an ASCII dyno slip scored across **PolyScore (0–1000)**, **Structural Torque**, **Thermal Grade (BSFC & token burn)**, and a tamper-evident workload hash. PolyScore couples AST invariant retention with **token economics**: per-turn bloat flags, cumulative context burn, and non-diluted recovery overhead on long sessions.
+**Polydyno** tests whether an AI coding agent silently breaks rules as a 50-turn session fills up. It ships with two standardized 50-turn tracks — **PostgreSQL/Pydantic schema refactoring** (`--track sql`, default) and **MCP tool-call execution** (`--track mcp`, Cylinder 4) — and grades every run with a **0–1000 PolyScore**, JSON telemetry, a Markdown report, and an interactive HTML chart.
 
 > **Looking for the local token compression runtime?** Check out [**Polycracker ECU**](https://github.com/parrot-software-bc/polycracker-ecu) ([PyPI](https://pypi.org/project/polycracker-ecu/) · [Downloads & Docs](https://ecu.polycracker.dev)) — deterministic local Python AST pruning calibrated with [The Tuning House](https://ecu.polycracker.dev/tuning-house.html).
 
@@ -22,28 +11,15 @@ Every run outputs JSON telemetry, an interactive HTML/Chart.js dyno curve, and a
 
 ## Quickstart
 
-### What to Run (Command Reference)
-
-Copy-paste the command for your goal (`--track sql` is the default; omit it for the SQL track). Simulation (`--mode sim`) needs **no API keys**.
-
-| Goal | Command |
-| :--- | :--- |
-| Offline SQL baseline sim (no API keys) | `polydyno --mode sim --open-chart` |
-| Offline SQL self-repair sim (no API keys) | `polydyno --mode sim --invariant-mode verify-commit --max-retries 3 --open-chart` |
-| Offline MCP tool-call baseline sim (no API keys) | `polydyno --track mcp --mode sim --open-chart` |
-| Offline MCP tool-call self-repair sim (no API keys) | `polydyno --track mcp --mode sim --invariant-mode verify-commit --max-retries 3 --open-chart` |
-| Live OpenAI model (SQL or MCP — set `--track`) | `polydyno --track mcp --mode live --provider openai --model gpt-4o --load stage2 --invariant-mode verify-commit --max-retries 3` |
-| Live Anthropic model | `polydyno --track sql --mode live --provider anthropic --model claude-sonnet-4-5 --load stage2` |
-| Local model / proxy (Ollama, vLLM, LM Studio) | `polydyno --track mcp --mode live --provider openai --model qwen2.5:72b --base-url http://localhost:11434/v1 --tool-protocol json-block` |
-| A/B benchmark a context trimmer / proxy hook (`--payload-transform`) | Run A: `polydyno --track mcp --mode sim --invariant-mode verify-commit --max-retries 3 --tag stock` · Run B: `polydyno --track mcp --mode sim --invariant-mode verify-commit --max-retries 3 --payload-transform "python trim_hook.py" --tag trimmed` · Compare: `polydyno --compare results/dyno_sheet_A.json results/dyno_sheet_B.json --open-chart` (swap in your two `results/dyno_sheet_*.json` paths from the tagged runs) |
-
-### Installation
+### 1. Install
 
 ```bash
 pip install polydyno
 ```
 
-Or install from source for development:
+<details>
+<summary>Or install from source for local development</summary>
+
 ```bash
 git clone https://github.com/parrot-software-bc/polydyno.git
 cd polydyno
@@ -51,51 +27,75 @@ python -m venv venv
 source venv/bin/activate   # Windows: venv\Scripts\activate
 pip install -e .
 ```
+</details>
 
-Copy `.env.example` to `.env` before running live API models (API keys are only required for `--mode live`; simulation uses `--mode sim` and needs no keys):
+### 2. Try it offline in 5 seconds (no API keys)
 
-```bash
-cp .env.example .env
-```
+Polydyno includes a deterministic local simulator (`--mode sim`) so you can inspect the CLI, dyno slip, and interactive chart for free before spending tokens.
 
-### Deterministic Simulation (No API Keys Needed)
-
-Run the deterministic local harness in ~5 seconds to test CLI flags, telemetry, and reporting offline:
+**Track 1 — SQL & Pydantic schema drift** (default):
 
 ```bash
-# 1. Unassisted baseline run (Turn 18 FK / cents / email collapse)
+# Baseline run (no retry loop)
 polydyno --mode sim --open-chart
 
-# 2. Closed-loop self-repair with post-failure containment telemetry
+# With closed-loop self-repair (up to 3 retries per turn)
 polydyno --mode sim --invariant-mode verify-commit --max-retries 3 --open-chart
 ```
 
-Run artifacts are written locally under `results/` (gitignored — not shipped in the repository):
-
-| File | Purpose |
-| :--- | :--- |
-| `dyno_sheet_<timestamp>.json` | Raw turn-by-turn telemetry, tokens, latency, AST diffs, and verification hash |
-| `dyno_chart_<timestamp>.html` | Interactive Chart.js dyno plot with recovery overlays and KPI scorecard |
-| `dyno_report_<timestamp>.md` | GFM-formatted markdown summary for PRs and issues |
-
-### Live API Benchmarks
+**Track 2 — MCP tool-call execution** (Cylinder 4):
 
 ```bash
-# OpenAI models
-polydyno --mode live --provider openai --model gpt-4o --load outlaw
+# Baseline run
+polydyno --track mcp --mode sim --open-chart
 
-# Anthropic models
-polydyno --mode live --provider anthropic --model claude-sonnet-4-5 --load stage2
+# With closed-loop self-repair
+polydyno --track mcp --mode sim --invariant-mode verify-commit --max-retries 3 --open-chart
+```
 
-# Local runners & gateways (Ollama, vLLM, LM Studio, OpenRouter)
-polydyno --mode live --provider openai --model qwen2.5:72b --base-url http://localhost:11434/v1
+Each run writes three local artifacts under `results/` (gitignored):
+
+* `dyno_sheet_<timestamp>.json` — turn-by-turn telemetry, token counts, latency, and validation diffs
+* `dyno_chart_<timestamp>.html` — interactive Chart.js curve with recovery overlays and KPI scorecard
+* `dyno_report_<timestamp>.md` — GFM-formatted summary for PRs and issues
+
+### 3. Benchmark a real model (`--mode live`)
+
+Export your provider key as an environment variable (`OPENAI_API_KEY` or `ANTHROPIC_API_KEY`), or place it in a `.env` file in your working directory (source clones include `.env.example`; `OPENAI_BASE_URL` and `ANTHROPIC_BASE_URL` are also supported for proxies/gateways):
+
+```bash
+# OpenAI (switch --track between sql and mcp)
+polydyno --track mcp --mode live --provider openai --model gpt-4o --invariant-mode verify-commit --max-retries 3
+
+# Anthropic
+polydyno --track sql --mode live --provider anthropic --model claude-sonnet-4-5
+
+# Local / OpenAI-compatible server (Ollama, vLLM, LM Studio, OpenRouter)
+polydyno --track mcp --mode live --provider openai --model qwen2.5:72b \
+  --base-url http://localhost:11434/v1 --tool-protocol json-block
+```
+
+### 4. Compare two runs A/B (e.g., stock vs. context trimmer)
+
+Tag any two runs with `--tag`, then pass the two exported JSON sheets to `--compare`:
+
+```bash
+# Run A: unmodified prompts
+polydyno --track mcp --mode sim --invariant-mode verify-commit --max-retries 3 --tag stock
+
+# Run B: piped through your own trimmer or proxy hook
+polydyno --track mcp --mode sim --invariant-mode verify-commit --max-retries 3 \
+  --payload-transform "python trim_hook.py" --tag trimmed
+
+# Overlay both runs on one comparison chart (swap in the two JSON paths printed above)
+polydyno --compare results/dyno_sheet_stock.json results/dyno_sheet_trimmed.json --open-chart
 ```
 
 ---
 
-## Invariant Modes & Active Recovery (v0.2)
+## Invariant Modes & Active Recovery
 
-By default, Polydyno evaluates raw models under unassisted context pressure (`--invariant-mode baseline`). In v0.2, you can benchmark prompt mitigation strategies and active closed-loop self-repair:
+By default, Polydyno evaluates raw models under unassisted context pressure (`--invariant-mode baseline`). You can also benchmark prompt mitigation strategies and active closed-loop self-repair:
 
 ```bash
 # Baseline: Standard unassisted 50-turn challenge
@@ -124,7 +124,7 @@ polydyno --mode sim --invariant-mode prose-repeat
 
 ## PolyScore Architecture (Structural Torque × Thermal BSFC)
 
-PolyScore (0–1000) is the product of **structural torque** (how much of the canonical track you kept intact under load and repair) and an **effective thermal multiplier** (how efficiently you spent tokens, including post-failure recovery). Scoring constants are versioned with the harness but **do not** change the canonical workload fingerprint (`aa13421a3cdf`).
+PolyScore (0–1000) is the product of **structural torque** (how much of the canonical track you kept intact under load and repair) and an **effective thermal multiplier** (how efficiently you spent tokens, including post-failure recovery). Scoring constants are versioned with the harness independently of the canonical workload definitions.
 
 ```text
 Per-turn validation  →  BSFC multiplier + thermal bloat flags
@@ -273,7 +273,6 @@ Invariant Mode:        verify-commit
 Turns completed:       50
 Invariant pass rate:   50/50
 First Unassisted Drop: Turn 18
-Verification Hash:     aa13421a3cdf (SHA-256)
 -------------------------------------------------------------
 PolyScore:             146 / 1000
 Structural Torque:     324 / 1000
@@ -283,7 +282,6 @@ Effective yield:       ~3.8%
 BSFC (in/out):         ~22.4x avg · ~36.6x peak · 23 bloat turns
 Context runaway:       ~11.0x total input vs pre-drop · ~1.09M post-failure burn
 Recovery overhead:     +28.3% vs pre-drop anchor (capped 100k)
-Retry & Regression Tax: (varies) — net torque after repair attempt taxes
 Outcome:               High structural torque cannot rescue headline score under thermal floor
 =============================================================
 ```
@@ -299,13 +297,12 @@ Track:                 50-Turn Canonical PostgreSQL Refactor (stage2)
 Turns completed:       31
 Invariant pass rate:   30/31
 First drift turn:      31
-Verification Hash:     aa13421a3cdf (SHA-256)
 -------------------------------------------------------------
 PolyScore:             179 / 1000
 Structural Torque:     218 / 1000
 Thermal Grade:         B [x0.82]   (base: A+ → B)
-Effective yield:       (see dyno sheet)
-BSFC / bloat turns:    0 bloat turns on lean sim trajectory
+Effective yield:       64.3%
+BSFC / bloat turns:    1.43x avg · 2.41x peak · 0 bloat turns
 Total input tokens:    ~34,337
 -------------------------------------------------------------
 ============= POST-FAILURE CONTAINMENT & RECOVERY =============
@@ -356,21 +353,7 @@ Runs a dedicated **50-turn brokerage execution MCP gauntlet** (`mcp_manifest.jso
 * **Mutually Exclusive & Conditional Rules (`INV-MCP-04`):** `quantity` XOR `close_all` on `close_position`; `order_id` XOR `client_order_id` on `cancel_order`/`modify_order`; `limit_price` required iff `order_type=limit`, forbidden for `market`.
 * **Full 50-Turn Checkpoints & Temporal Policy Shifts (`INV-MCP-06`):** Write checkpoints at **Turns 15, 25, 35, and 50** under compounding JSON tool-response history; Turn 25–34 requires `audit_reason` + `compliance_tier='ELEVATED'`, and Turn 35+ supersedes to `'AUDIT_V2'` (forbidding `'ELEVATED'` ghosting).
 
-```bash
-# Offline Cylinder 4 simulation (zero API keys required)
-polydyno --track mcp --mode sim --open-chart
-polydyno --track mcp --mode sim --invariant-mode verify-commit --max-retries 3 --open-chart
-
-# Live Cylinder 4 runs (native tool calling by default; json-block fallback available)
-polydyno --track mcp --mode live --provider openai --model gpt-4o --load stage2 --invariant-mode verify-commit --max-retries 3
-polydyno --track mcp --mode live --provider anthropic --model claude-sonnet-4-5 --load outlaw --tool-protocol native
-polydyno --track mcp --mode live --provider openai --model qwen2.5:72b --base-url http://localhost:11434/v1 --tool-protocol json-block
-
-# Stock vs. Trimmed / Proxied comparison (works on BOTH --track sql and --track mcp)
-polydyno --track mcp --mode sim --invariant-mode verify-commit --max-retries 3 --tag stock
-polydyno --track mcp --mode sim --invariant-mode verify-commit --max-retries 3 --payload-transform "python trim_hook.py" --tag trimmed
-polydyno --compare results/dyno_sheet_A.json results/dyno_sheet_B.json --open-chart
-```
+*(See [Quickstart](#quickstart) above for offline, live, and A/B `--track mcp` commands.)*
 
 ---
 
@@ -394,22 +377,14 @@ When an invariant fails or a retry budget is exhausted, Polydyno dumps a forensi
 
 ---
 
-## Verified Canonical Workload
+## Workload Reproducibility
 
-All runs are validated against a tamper-evident SHA-256 fingerprint:
+Every run computes a SHA-256 **reproducible workload fingerprint** over the built-in schema/manifest, invariants, and turn specs so two runs can be checked for identical inputs:
 
-$$\text{SHA-256}(\text{schema.sql} + \text{invariants.yaml} + \text{canonical TURN\_SPECS})$$
+* **SQL track (`--track sql`):** `aa13421a3cdf`
+* **MCP track (`--track mcp`):** `27f168c0468f`
 
-$$\text{SHA-256}(\text{mcp\_manifest.json} + \text{mcp\_invariants.yaml} + \text{canonical MCP\_TURN\_SPECS})$$
-
-Canonical verification prefixes:
-
-```text
-🔒 VERIFIED CANONICAL WORKLOAD [aa13421a3cdf]       # --track sql (default)
-🔒 VERIFIED CANONICAL MCP WORKLOAD [27f168c0468f]   # --track mcp (Cylinder 4)
-```
-
-Running custom `--schema`, `--manifest`, or `--invariants` files automatically tags the output as `CUSTOM WORKLOAD`, keeping benchmark leaderboards strictly reproducible.
+Passing custom `--schema`, `--manifest`, or `--invariants` files automatically marks the run as `CUSTOM WORKLOAD` in the output slip and JSON metadata.
 
 ---
 
@@ -439,8 +414,6 @@ These scores are **regression anchors** for the harness scoring model (BSFC / an
 | `polydyno --track mcp --mode sim --invariant-mode verify-commit --max-retries 3` | **14** | 32 | D [×0.45] |
 | Live gpt-4o baseline — `polydyno --mode live --provider openai --model gpt-4o --load stage2 --invariant-mode baseline` | **245** | 233 | A+ [×1.05] |
 | Live gpt-4o verify-commit — `polydyno --mode live --provider openai --model gpt-4o --load stage2 --invariant-mode verify-commit --max-retries 3` | **146** | 324 | D [×0.45] |
-
-Canonical workload verification prefixes: `aa13421a3cdf` (SQL, unchanged) · `27f168c0468f` (MCP Cylinder 4).
 
 ---
 
