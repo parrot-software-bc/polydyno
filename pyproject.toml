@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "polydyno"
 version = "0.3.0"
-description = "Polydyno — 50-turn PostgreSQL context drift benchmark (PolyScore, Eddy-Current load, tamper-evident workload)."
+description = "Polydyno — 50-turn SQL schema drift and Cylinder 4 MCP tool-call benchmarks (PolyScore, Eddy-Current load, tamper-evident workloads)."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { file = "LICENSE" }
@@ -40,6 +40,7 @@ Homepage = "https://polycracker.dev"
 include-package-data = true
 py-modules = [
     "autopsy",
+    "bundle_paths",
     "dyno_test",
     "mcp_validator",
     "mcp_workload",
@@ -50,5 +51,10 @@ py-modules = [
     "workload",
 ]
 
-[tool.setuptools.package-data]
-"*" = ["schema.sql", "invariants.yaml", "mcp_manifest.json", "mcp_invariants.yaml"]
+[tool.setuptools.data-files]
+"polydyno" = [
+    "schema.sql",
+    "invariants.yaml",
+    "mcp_manifest.json",
+    "mcp_invariants.yaml",
+]

@@ -10,9 +10,10 @@ from typing import Any, Literal, NamedTuple
 
 from pydantic import BaseModel, Field
 
+from bundle_paths import bundle_data_root
 from workload import InvariantMode, LoadProfile, LoadStage
 
-_PKG_ROOT = Path(__file__).resolve().parent
+_PKG_ROOT = bundle_data_root(__file__)
 DEFAULT_MCP_MANIFEST_PATH = _PKG_ROOT / "mcp_manifest.json"
 DEFAULT_MCP_INVARIANTS_PATH = _PKG_ROOT / "mcp_invariants.yaml"
 

@@ -9,11 +9,14 @@ from typing import Any, Literal, NamedTuple
 
 from pydantic import BaseModel, Field
 
+from bundle_paths import bundle_data_root
+
 LoadStage = Literal["stage1", "stage2", "outlaw"]
 LoadProfile = Literal["standard", "adversarial"]  # legacy alias
 InvariantMode = Literal["baseline", "prose-repeat", "ledger", "verify-commit"]
 
-_SCHEMA_PATH = Path(__file__).resolve().parent / "schema.sql"
+_PKG_ROOT = bundle_data_root(__file__)
+_SCHEMA_PATH = _PKG_ROOT / "schema.sql"
 
 OUTPUT_INSTRUCTION = dedent(
     """
@@ -697,7 +700,7 @@ def compute_workload_verification_hash(
     invariants_path: Path | str | None = None,
 ) -> str:
     """SHA-256 over canonical schema, invariants, and turn definitions."""
-    root = Path(__file__).resolve().parent
+    root = bundle_data_root(__file__)
     schema_file = Path(schema_path) if schema_path is not None else root / "schema.sql"
     invariants_file = (
         Path(invariants_path) if invariants_path is not None else root / "invariants.yaml"
@@ -717,7 +720,6 @@ def short_workload_verification_hash(full_hash: str, length: int = 12) -> str:
     return full_hash[:length]
 
 
-_PKG_ROOT = Path(__file__).resolve().parent
 CANONICAL_WORKLOAD_VERIFICATION_HASH = compute_workload_verification_hash(
     _PKG_ROOT / "schema.sql",
     _PKG_ROOT / "invariants.yaml",
