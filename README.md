@@ -1,12 +1,18 @@
 # 🏎️ Polydyno (v0.3.0)
 
-A standardized 50-turn adversarial context drift and invariant benchmark harness for AI coding agents.
+A standardized 50-turn adversarial context drift and invariant benchmark harness for AI coding agents — **two canonical tracks**, same scoring engine:
+
+| Track | CLI | What it stresses |
+| :--- | :--- | :--- |
+| **SQL / Pydantic** (default) | `--track sql` | PostgreSQL schema evolution + Pydantic refactor under long-context pressure |
+| **MCP tool-call (Cylinder 4)** | `--track mcp` | 50-turn brokerage MCP manifest: schema-strict tool args, safety gates, temporal policy shifts |
 
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 ![Verified Workload](https://img.shields.io/badge/workload-SHA--256%20verified-aa13421a3cdf)
+![MCP Workload](https://img.shields.io/badge/MCP%20workload-SHA--256%20verified-27f168c0468f)
 
-Polydyno evaluates agent state retention across long sessions. Instead of isolated tool calls or single-shot evals, Polydyno subjects models to a standardized 50-turn canonical PostgreSQL schema and Pydantic refactoring track. As context inflates, agents face **adversarial knocks** (production incident threads, EXPLAIN dumps, breaking product specs) designed to induce silent invariant loss, AST drift, and token thrashing.
+Polydyno evaluates agent state retention across long sessions. Instead of isolated tool calls or single-shot evals, you pick a track and run the same **50-turn** gauntlet: SQL agents carry forward DDL and dual AST artifacts; MCP agents carry forward JSON tool calls against `mcp_manifest.json`. As context inflates, agents face **adversarial knocks** (incident threads, EXPLAIN dumps, breaking specs) designed to induce silent invariant loss, AST or tool-schema drift, and token thrashing.
 
 Every run outputs JSON telemetry, an interactive HTML/Chart.js dyno curve, and an ASCII dyno slip scored across **PolyScore (0–1000)**, **Structural Torque**, **Thermal Grade (BSFC & token burn)**, and a tamper-evident workload hash. PolyScore couples AST invariant retention with **token economics**: per-turn bloat flags, cumulative context burn, and non-diluted recovery overhead on long sessions.
 
@@ -15,6 +21,21 @@ Every run outputs JSON telemetry, an interactive HTML/Chart.js dyno curve, and a
 ---
 
 ## Quickstart
+
+### What to Run (Command Reference)
+
+Copy-paste the command for your goal (`--track sql` is the default; omit it for the SQL track). Simulation (`--mode sim`) needs **no API keys**.
+
+| Goal | Command |
+| :--- | :--- |
+| Offline SQL baseline sim (no API keys) | `polydyno --mode sim --open-chart` |
+| Offline SQL self-repair sim (no API keys) | `polydyno --mode sim --invariant-mode verify-commit --max-retries 3 --open-chart` |
+| Offline MCP tool-call baseline sim (no API keys) | `polydyno --track mcp --mode sim --open-chart` |
+| Offline MCP tool-call self-repair sim (no API keys) | `polydyno --track mcp --mode sim --invariant-mode verify-commit --max-retries 3 --open-chart` |
+| Live OpenAI model (SQL or MCP — set `--track`) | `polydyno --track mcp --mode live --provider openai --model gpt-4o --load stage2 --invariant-mode verify-commit --max-retries 3` |
+| Live Anthropic model | `polydyno --track sql --mode live --provider anthropic --model claude-sonnet-4-5 --load stage2` |
+| Local model / proxy (Ollama, vLLM, LM Studio) | `polydyno --track mcp --mode live --provider openai --model qwen2.5:72b --base-url http://localhost:11434/v1 --tool-protocol json-block` |
+| A/B benchmark a context trimmer / proxy hook (`--payload-transform`) | Run A: `polydyno --track mcp --mode sim --invariant-mode verify-commit --max-retries 3 --tag stock` · Run B: `polydyno --track mcp --mode sim --invariant-mode verify-commit --max-retries 3 --payload-transform "python trim_hook.py" --tag trimmed` · Compare: `polydyno --compare results/dyno_sheet_A.json results/dyno_sheet_B.json --open-chart` (swap in your two `results/dyno_sheet_*.json` paths from the tagged runs) |
 
 ### Installation
 
