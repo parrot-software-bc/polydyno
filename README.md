@@ -7,6 +7,19 @@
 
 > **Looking for the local token compression runtime?** Check out [**Polycracker ECU**](https://github.com/parrot-software-bc/polycracker-ecu) ([PyPI](https://pypi.org/project/polycracker-ecu/) · [Downloads & Docs](https://ecu.polycracker.dev)) — deterministic local Python AST pruning calibrated with [The Tuning House](https://ecu.polycracker.dev/tuning-house.html).
 
+### Live v2 Telemetry & Drift Autopsy (`--open-chart`)
+
+**1. Polyscore & 18-Metric Telemetry Sweep**
+
+<img width="800" alt="Polyscore & 18-Metric Telemetry Sweep" src="https://github.com/user-attachments/assets/f840df75-58db-46fc-bfac-d31b1a569a26" />
+
+**2. Power Band Crossover & Context Runaway Curves**
+
+<img width="800" alt="Power Band Crossover & Context Runaway Curves" src="https://github.com/user-attachments/assets/36109801-d142-48f2-9ac6-59c21141361b" />
+
+**3. Black Box Autopsy & Unified SQL Diff**
+
+<img width="800" alt="Black Box Autopsy & Unified SQL Diff" src="https://github.com/user-attachments/assets/0b583853-4a70-4532-8e56-13179d207d91" />
 ---
 
 ## Quickstart
