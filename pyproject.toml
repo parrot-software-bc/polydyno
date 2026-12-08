@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "polydyno"
-version = "0.3.1"
+version = "0.3.2"
 description = "Polydyno — 50-turn SQL schema drift and Cylinder 4 MCP tool-call benchmarks (PolyScore, Eddy-Current load, tamper-evident workloads)."
 readme = "README.md"
 requires-python = ">=3.10"

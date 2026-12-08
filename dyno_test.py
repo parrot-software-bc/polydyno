@@ -111,7 +111,7 @@ def _package_version() -> str:
 
         return version("polydyno")
     except Exception:
-        return "0.3.1"
+        return "0.3.2"
 
 
 def _console() -> "Console":

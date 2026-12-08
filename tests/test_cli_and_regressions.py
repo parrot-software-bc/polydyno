@@ -18,7 +18,7 @@ def test_version_flag(capsys: pytest.CaptureFixture[str]) -> None:
         _parse_args(["--version"])
     assert exc.value.code == 0
     out = capsys.readouterr().out
-    assert "0.3.1" in out
+    assert "0.3.2" in out
 
 
 def test_normalize_cli_argv_preserves_tag_polydyno() -> None:
