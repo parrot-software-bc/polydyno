@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import json
+import re
 from datetime import datetime, timezone
+from html import escape
 from pathlib import Path
 from textwrap import dedent
 from typing import Any
@@ -28,6 +31,25 @@ from rich.table import Table
 from rich.text import Text
 
 DYNO_HEADER = "🏎️ POLYCRACKER DYNO — 50-TURN CONTEXT DRIFT & INVARIANT BENCHMARK"
+
+
+def _js_json(value: Any) -> str:
+    """Serialize data for safe embedding inside HTML <script> blocks."""
+    return json.dumps(value, ensure_ascii=False).replace("</", "<\\/")
+
+
+def _sanitize_tag_slug(tag: str) -> str:
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", tag.strip())
+    return slug[:48] or "run"
+
+
+def _unique_result_path(out_dir: Path, stem: str, suffix: str) -> Path:
+    candidate = out_dir / f"{stem}{suffix}"
+    counter = 2
+    while candidate.exists():
+        candidate = out_dir / f"{stem}_{counter}{suffix}"
+        counter += 1
+    return candidate
 
 LOAD_TORQUE_MULTIPLIER: dict[str, float] = {
     "stage1": 0.4,
@@ -191,7 +213,9 @@ def export_dyno_sheet(sheet: DynoRunSheet, results_dir: str | Path = "results") 
     out_dir = Path(results_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-    path = out_dir / f"dyno_sheet_{stamp}.json"
+    tag = sheet.metadata.get("tag")
+    tag_prefix = f"{_sanitize_tag_slug(str(tag))}_" if tag else ""
+    path = _unique_result_path(out_dir, f"dyno_sheet_{tag_prefix}{stamp}", ".json")
     path.write_text(sheet.model_dump_json(indent=2), encoding="utf-8")
     return path
 
@@ -770,7 +794,9 @@ def export_markdown_report(
         out_path = out_root
     else:
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-        out_path = out_root / f"dyno_report_{stamp}.md"
+        tag = sheet.metadata.get("tag")
+        tag_prefix = f"{_sanitize_tag_slug(str(tag))}_" if tag else ""
+        out_path = _unique_result_path(out_root, f"dyno_report_{tag_prefix}{stamp}", ".md")
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     row = _sheet_summary_row("Run", sheet)
@@ -1197,16 +1223,35 @@ def export_html_dyno_chart(
     diff_html = autopsy_diff_to_html(sheet.autopsy)
     noise_html = ""
     if sheet.autopsy and sheet.autopsy.adversarial_context_noise:
-        from html import escape
-
         noise_html = escape(sheet.autopsy.adversarial_context_noise)
+
+    esc_provider = escape(str(sheet.provider))
+    esc_model = escape(str(sheet.model))
+    esc_verify_badge = escape(verify_badge)
+    esc_hero_subtext = escape(hero_subtext)
+    esc_load_stage = escape(str(load_stage))
+    esc_invariant_mode = escape(invariant_mode)
+    js_labels = _js_json(labels)
+    js_input_tokens = _js_json(input_tokens)
+    js_recovery_tokens = _js_json(recovery_tokens_series)
+    js_repair_attempts = _js_json(repair_attempts_series)
+    js_cascading = _js_json(cascading_series)
+    js_costs = _js_json(costs)
+    js_retention_pct = _js_json(retention_pct)
+    js_torque_series = _js_json(torque_series)
+    js_collateral_churn = _js_json(collateral_churn_series)
+    js_net_diff = _js_json(net_diff_series)
+    js_lines_added = _js_json(lines_added_series)
+    js_lines_removed = _js_json(lines_removed_series)
 
     out_root = Path(results_dir)
     if out_root.suffix.lower() == ".html":
         out_path = out_root
     else:
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-        out_path = out_root / f"dyno_chart_{stamp}.html"
+        tag = sheet.metadata.get("tag")
+        tag_prefix = f"{_sanitize_tag_slug(str(tag))}_" if tag else ""
+        out_path = _unique_result_path(out_root, f"dyno_chart_{tag_prefix}{stamp}", ".html")
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     html_doc = f"""<!DOCTYPE html>
@@ -1214,7 +1259,7 @@ def export_html_dyno_chart(
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Polycracker Dyno — {sheet.provider}/{sheet.model}</title>
+  <title>Polycracker Dyno — {esc_provider}/{esc_model}</title>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
   <style>
     :root {{
@@ -1322,12 +1367,12 @@ def export_html_dyno_chart(
       <div class="kpi hero">
         <label>PolyScore</label>
         <span class="polyscore-value">{score}</span>
-        <div class="poly-sub">{hero_subtext}</div>
-        <span class="verify">{verify_badge}</span>
+        <div class="poly-sub">{esc_hero_subtext}</div>
+        <span class="verify">{esc_verify_badge}</span>
       </div>
-      <div class="kpi"><label>Load Stage</label><strong>{load_stage}</strong></div>
-      <div class="kpi"><label>Invariant Mode</label><strong>{invariant_mode}</strong></div>
-      <div class="kpi"><label>Model</label><strong>{sheet.provider}/{sheet.model}</strong></div>
+      <div class="kpi"><label>Load Stage</label><strong>{esc_load_stage}</strong></div>
+      <div class="kpi"><label>Invariant Mode</label><strong>{esc_invariant_mode}</strong></div>
+      <div class="kpi"><label>Model</label><strong>{esc_provider}/{esc_model}</strong></div>
       {pt_kpi}
       <div class="kpi"><label>First Unassisted Drop</label><strong>{f"Turn {first_unassisted_drop}" if first_unassisted_drop else "none"}</strong></div>
       <div class="kpi"><label>Terminal Drift Turn</label><strong>{f"Turn {drift_turn}" if drift_turn else "none"}</strong></div>
@@ -1366,18 +1411,18 @@ def export_html_dyno_chart(
     </div>
   </div>
   <script>
-    const labels = {labels!r};
-    const inputTokens = {input_tokens!r};
-    const recoveryTokens = {recovery_tokens_series!r};
-    const repairAttempts = {repair_attempts_series!r};
-    const cascadingBreaks = {cascading_series!r};
-    const costs = {costs!r};
-    const retentionPct = {retention_pct!r};
-    const torqueSeries = {torque_series!r};
-    const collateralChurn = {collateral_churn_series!r};
-    const netDiffLines = {net_diff_series!r};
-    const linesAdded = {lines_added_series!r};
-    const linesRemoved = {lines_removed_series!r};
+    const labels = {js_labels};
+    const inputTokens = {js_input_tokens};
+    const recoveryTokens = {js_recovery_tokens};
+    const repairAttempts = {js_repair_attempts};
+    const cascadingBreaks = {js_cascading};
+    const costs = {js_costs};
+    const retentionPct = {js_retention_pct};
+    const torqueSeries = {js_torque_series};
+    const collateralChurn = {js_collateral_churn};
+    const netDiffLines = {js_net_diff};
+    const linesAdded = {js_lines_added};
+    const linesRemoved = {js_lines_removed};
     const driftTurn = {drift_turn_js};
     const tokenPointColors = labels.map((_, idx) => {{
       if (cascadingBreaks[idx] > 0) return '#ff4d4f';
@@ -1629,12 +1674,19 @@ def export_html_compare_chart(
     results_dir: str | Path = "results",
 ) -> Path:
     """Export a side-by-side dark-mode Chart.js HTML comparison dashboard for two runs."""
-    from html import escape
-
-    out_dir = Path(results_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out_root = Path(results_dir)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-    out_path = out_dir / f"dyno_compare_{stamp}.html"
+    tag_a = sheet_a.metadata.get("tag")
+    tag_b = sheet_b.metadata.get("tag")
+    if tag_a and tag_b:
+        stem = f"dyno_compare_{_sanitize_tag_slug(str(tag_a))}_vs_{_sanitize_tag_slug(str(tag_b))}_{stamp}"
+    else:
+        stem = f"dyno_compare_{stamp}"
+    if out_root.suffix.lower() == ".html":
+        out_path = out_root
+    else:
+        out_root.mkdir(parents=True, exist_ok=True)
+        out_path = _unique_result_path(out_root, stem, ".html")
 
     label_a = str(sheet_a.metadata.get("tag") or f"Run A ({sheet_a.provider}/{sheet_a.model})")
     label_b = str(sheet_b.metadata.get("tag") or f"Run B ({sheet_b.provider}/{sheet_b.model})")
@@ -1657,6 +1709,16 @@ def export_html_compare_chart(
     in_b = _align_series(sheet_b, [t.input_tokens for t in sheet_b.turns])
     churn_a = _align_series(sheet_a, [t.collateral_churn_chars for t in sheet_a.turns])
     churn_b = _align_series(sheet_b, [t.collateral_churn_chars for t in sheet_b.turns])
+
+    js_labels = _js_json(labels)
+    js_label_a = _js_json(label_a)
+    js_label_b = _js_json(label_b)
+    js_torque_a = _js_json(torque_a)
+    js_torque_b = _js_json(torque_b)
+    js_in_a = _js_json(in_a)
+    js_in_b = _js_json(in_b)
+    js_churn_a = _js_json(churn_a)
+    js_churn_b = _js_json(churn_b)
 
     html_doc = f"""<!DOCTYPE html>
 <html lang="en">
@@ -1716,14 +1778,16 @@ def export_html_compare_chart(
     </div>
   </div>
   <script>
-    const labels = {labels!r};
+    const labels = {js_labels};
+    const labelA = {js_label_a};
+    const labelB = {js_label_b};
     new Chart(document.getElementById('cmpTorque'), {{
       type: 'line',
       data: {{
         labels,
         datasets: [
-          {{ label: {label_a!r} + ' Torque', data: {torque_a!r}, borderColor: '#58a6ff', backgroundColor: 'rgba(88,166,255,0.12)', tension: 0.2 }},
-          {{ label: {label_b!r} + ' Torque', data: {torque_b!r}, borderColor: '#3fb950', backgroundColor: 'rgba(63,185,80,0.12)', tension: 0.2 }},
+          {{ label: labelA + ' Torque', data: {js_torque_a}, borderColor: '#58a6ff', backgroundColor: 'rgba(88,166,255,0.12)', tension: 0.2 }},
+          {{ label: labelB + ' Torque', data: {js_torque_b}, borderColor: '#3fb950', backgroundColor: 'rgba(63,185,80,0.12)', tension: 0.2 }},
         ]
       }},
       options: {{ responsive: true, scales: {{ y: {{ min: 0, max: 1000, grid: {{ color: '#21262d' }} }}, x: {{ grid: {{ color: '#21262d' }} }} }} }}
@@ -1733,10 +1797,10 @@ def export_html_compare_chart(
       data: {{
         labels,
         datasets: [
-          {{ label: {label_a!r} + ' Input Tokens', data: {in_a!r}, borderColor: '#58a6ff', yAxisID: 'y', tension: 0.2 }},
-          {{ label: {label_b!r} + ' Input Tokens', data: {in_b!r}, borderColor: '#3fb950', yAxisID: 'y', tension: 0.2 }},
-          {{ label: {label_a!r} + ' Churn (chars)', data: {churn_a!r}, borderColor: '#f0883e', borderDash: [4,4], yAxisID: 'y1', tension: 0.2 }},
-          {{ label: {label_b!r} + ' Churn (chars)', data: {churn_b!r}, borderColor: '#ff7b72', borderDash: [4,4], yAxisID: 'y1', tension: 0.2 }},
+          {{ label: labelA + ' Input Tokens', data: {js_in_a}, borderColor: '#58a6ff', yAxisID: 'y', tension: 0.2 }},
+          {{ label: labelB + ' Input Tokens', data: {js_in_b}, borderColor: '#3fb950', yAxisID: 'y', tension: 0.2 }},
+          {{ label: labelA + ' Churn (chars)', data: {js_churn_a}, borderColor: '#f0883e', borderDash: [4,4], yAxisID: 'y1', tension: 0.2 }},
+          {{ label: labelB + ' Churn (chars)', data: {js_churn_b}, borderColor: '#ff7b72', borderDash: [4,4], yAxisID: 'y1', tension: 0.2 }},
         ]
       }},
       options: {{
@@ -1752,6 +1816,7 @@ def export_html_compare_chart(
 </body>
 </html>
 """
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(html_doc, encoding="utf-8")
     return out_path
 

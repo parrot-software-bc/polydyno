@@ -41,6 +41,8 @@ from providers import (
     SimulatedRunner,
     ToolProtocol,
     TurnCompletion,
+    is_fatal_provider_error,
+    is_retryable_provider_error,
 )
 from telemetry import (
     DynoDashboard,
@@ -93,32 +95,23 @@ def _looks_like_program_token(token: str) -> bool:
 
 
 def _normalize_cli_argv(argv: list[str] | None) -> list[str]:
-    """Build an argparse-safe argv list (no program name / launcher duplicates)."""
+    """Strip only a leading console-script / program name so argparse sees flags only."""
     if argv is None:
         raw = sys.argv[1:]
     else:
         raw = list(argv)
-        if raw and _looks_like_program_token(raw[0]):
-            raw = raw[1:]
+    if raw and _looks_like_program_token(raw[0]):
+        return raw[1:]
+    return raw
 
-    launcher_resolved: set[Path] = set()
-    for candidate in (sys.argv[:1] if sys.argv else []):
-        try:
-            launcher_resolved.add(Path(candidate).resolve())
-        except OSError:
-            pass
 
-    normalized: list[str] = []
-    for token in raw:
-        if _looks_like_program_token(token):
-            continue
-        try:
-            if Path(token).resolve() in launcher_resolved:
-                continue
-        except OSError:
-            pass
-        normalized.append(token)
-    return normalized
+def _package_version() -> str:
+    try:
+        from importlib.metadata import version
+
+        return version("polydyno")
+    except Exception:
+        return "0.3.1"
 
 
 def _console() -> "Console":
@@ -304,6 +297,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         metavar="K",
         help="Self-repair retry budget per turn on validation failure (default: 0, or 3 when --invariant-mode verify-commit)",
     )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {_package_version()}",
+    )
     return parser.parse_args(_normalize_cli_argv(argv))
 
 
@@ -317,7 +315,13 @@ def _resolve_max_retries(args: argparse.Namespace) -> int:
 
 def _validate_args(args: argparse.Namespace) -> None:
     if args.compare:
+        for label, sheet_path in (("SHEET_A", args.compare[0]), ("SHEET_B", args.compare[1])):
+            path = Path(sheet_path)
+            if not path.is_file():
+                raise SystemExit(f"--compare {label} not found: {path}")
         return
+    if not args.schema.is_file():
+        raise SystemExit(f"--schema not found: {args.schema}")
     if args.max_turns < 1:
         raise SystemExit("--max-turns must be at least 1")
     if args.max_turns > 50:
@@ -340,8 +344,9 @@ def _run_turn_with_retry(runner: LLMRunner | SimulatedRunner, prompt: str) -> Tu
             return runner.run_turn(prompt)
         except Exception as exc:
             last_error = exc
-            if attempt == 0:
-                time.sleep(3)
+            if is_fatal_provider_error(exc) or not is_retryable_provider_error(exc) or attempt == 1:
+                raise
+            time.sleep(3)
     assert last_error is not None
     raise last_error
 
@@ -357,8 +362,9 @@ def _run_repair_with_api_retry(
             return runner.run_repair_attempt(feedback_prompt, retry_attempt)
         except Exception as exc:
             last_error = exc
-            if attempt == 0:
-                time.sleep(3)
+            if is_fatal_provider_error(exc) or not is_retryable_provider_error(exc) or attempt == 1:
+                raise
+            time.sleep(3)
     assert last_error is not None
     raise last_error
 
@@ -659,6 +665,8 @@ def _run_mcp_dyno(args: argparse.Namespace) -> int:
                 dashboard.record_turn(record)
                 sheet.turns.append(record)
                 exit_code = 1
+                if args.stop_on_drift:
+                    break
                 continue
 
             native_calls = [tc.model_dump() for tc in completion.tool_calls]
@@ -709,11 +717,23 @@ def _run_mcp_dyno(args: argparse.Namespace) -> int:
                         max_retries=max_retries,
                         tool_protocol=tool_protocol,
                     )
-                    retry_completion = _run_repair_with_api_retry(
-                        runner,
-                        feedback_prompt,
-                        retry_idx,
-                    )
+                    try:
+                        retry_completion = _run_repair_with_api_retry(
+                            runner,
+                            feedback_prompt,
+                            retry_idx,
+                        )
+                    except Exception as exc:
+                        validation = ValidationResult(
+                            passed=False,
+                            ast_valid=False,
+                            invariants_intact=False,
+                            retention_score=f"0/{max(len(workload_turn.required_checks), 1)}",
+                            violated_invariants=["api_error"],
+                            failed_invariant_ids=["INV-MCP-01:TOOL_ENVELOPE"],
+                            diagnostic_reason=f"API Failure during self-repair: {exc}",
+                        )
+                        break
                     repair_attempts += 1
                     attempt_tokens = retry_completion.input_tokens + retry_completion.output_tokens
                     recovery_tokens += attempt_tokens
@@ -1000,6 +1020,8 @@ def run_dyno(args: argparse.Namespace) -> int:
                 dashboard.record_turn(record)
                 sheet.turns.append(record)
                 exit_code = 1
+                if args.stop_on_drift:
+                    break
                 continue
 
             validation = validate_response(
@@ -1044,11 +1066,25 @@ def run_dyno(args: argparse.Namespace) -> int:
                         max_retries=max_retries,
                         load_stage=load,
                     )
-                    retry_completion = _run_repair_with_api_retry(
-                        runner,
-                        feedback_prompt,
-                        retry_idx,
-                    )
+                    try:
+                        retry_completion = _run_repair_with_api_retry(
+                            runner,
+                            feedback_prompt,
+                            retry_idx,
+                        )
+                    except Exception as exc:
+                        validation = ValidationResult(
+                            passed=False,
+                            ast_valid=False,
+                            invariants_intact=False,
+                            retention_score=f"0/{len(workload_turn.expected_artifacts)}"
+                            if workload_turn.expected_artifacts
+                            else "0/0",
+                            violated_invariants=["api_error"],
+                            failed_invariant_ids=["INV-00:AST_SYNTAX"],
+                            diagnostic_reason=f"API Failure during self-repair: {exc}",
+                        )
+                        break
                     repair_attempts += 1
                     attempt_tokens = retry_completion.input_tokens + retry_completion.output_tokens
                     recovery_tokens += attempt_tokens
@@ -1182,6 +1218,7 @@ def run_dyno(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     try:
         args = _parse_args(argv)
+        _validate_args(args)
         if args.compare:
             return run_compare(args.compare[0], args.compare[1], open_chart=args.open_chart)
         return run_dyno(args)

@@ -1,4 +1,4 @@
-# 🏎️ Polydyno (v0.3.0)
+# 🏎️ Polydyno (v0.3.1)
 
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)

@@ -412,7 +412,25 @@ def validate_mcp_response(
                 extract_error = f"Malformed native tool_call arguments JSON: {tc['parse_error']}"
                 break
             parsed_calls.append({"name": tc["name"], "arguments": tc.get("arguments") or {}})
-    elif tool_protocol == "json-block" or not native_tool_calls:
+    elif tool_protocol == "native":
+        json_calls, json_err = extract_json_tool_calls(raw_response)
+        snippet = raw_response.strip().replace("\n", " ")[:120]
+        if json_calls:
+            extract_error = (
+                "Model emitted 0 native tool calls but returned a parseable ```json tool-call block "
+                "(re-run with --tool-protocol json-block if this endpoint does not support native function calling)."
+            )
+        elif snippet:
+            extract_error = (
+                "Model emitted 0 native tool calls in native tool protocol "
+                f"(assistant returned plain text; snippet: {snippet!r})."
+            )
+        else:
+            extract_error = (
+                "Model emitted 0 native tool calls in native tool protocol (empty assistant response)."
+            )
+        _ = json_err
+    else:
         parsed_calls, extract_error = extract_json_tool_calls(raw_response)
 
     if extract_error or not parsed_calls:

@@ -706,6 +706,11 @@ def validate_response(
         diagnostic = _build_diagnostic(violated)
         if missing:
             diagnostic += f" Retention {retention_score} missing: {', '.join(missing[:5])}"
+        thermal_efficiency_ratio, token_multiplier, thermal_bloat = compute_thermal_metrics(
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            schema_sql=sql,
+        )
         return ValidationResult(
             passed=False,
             ast_valid=False,
@@ -714,6 +719,9 @@ def validate_response(
             violated_invariants=violated,
             failed_invariant_ids=map_violated_to_invariant_ids(violated, missing),
             diagnostic_reason=diagnostic,
+            thermal_efficiency_ratio=thermal_efficiency_ratio,
+            token_multiplier=token_multiplier,
+            thermal_bloat=thermal_bloat,
             lines_added=lines_added,
             lines_removed=lines_removed,
             net_diff_lines=net_diff_lines,

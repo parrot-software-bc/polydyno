@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "polydyno"
-version = "0.3.0"
+version = "0.3.1"
 description = "Polydyno — 50-turn SQL schema drift and Cylinder 4 MCP tool-call benchmarks (PolyScore, Eddy-Current load, tamper-evident workloads)."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -33,8 +33,13 @@ dependencies = [
 polydyno = "dyno_test:main"
 polycracker = "dyno_test:main"
 
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
 [project.urls]
 Homepage = "https://polycracker.dev"
+Repository = "https://github.com/parrot-software-bc/polycracker-dyno"
+Issues = "https://github.com/parrot-software-bc/polycracker-dyno/issues"
 
 [tool.setuptools]
 include-package-data = true
@@ -50,6 +55,9 @@ py-modules = [
     "validator",
     "workload",
 ]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
 
 [tool.setuptools.data-files]
 "polydyno" = [

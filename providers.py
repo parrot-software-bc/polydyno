@@ -27,15 +27,28 @@ DEFAULT_MODELS: dict[ProviderName, str] = {
 
 # USD per 1M tokens (input, output) — indicative 2026 list pricing for cost estimates.
 PRICING_USD_PER_MTOK: dict[str, tuple[float, float]] = {
-    # OpenAI
-    "gpt-4.1": (2.0, 8.0),
+    # OpenAI (longest-prefix match in _pricing_for_model)
+    "gpt-6": (5.0, 20.0),
+    "gpt-5": (4.0, 16.0),
     "gpt-4.1-mini": (0.4, 1.6),
-    "o3": (10.0, 40.0),
-    "gpt-4o": (2.5, 10.0),
+    "gpt-4.1": (2.0, 8.0),
     "gpt-4o-mini": (0.15, 0.6),
+    "gpt-4o": (2.5, 10.0),
+    "o4-mini": (4.0, 16.0),
+    "o4": (12.0, 48.0),
+    "o3-mini": (3.0, 12.0),
+    "o3": (10.0, 40.0),
+    "o1-mini": (3.0, 12.0),
+    "o1": (15.0, 60.0),
     # Anthropic
-    "claude-sonnet-4-5": (3.0, 15.0),
+    "claude-opus-5-5": (15.0, 75.0),
+    "claude-sonnet-5-5": (3.0, 15.0),
+    "claude-haiku-5-5": (0.8, 4.0),
+    "claude-opus-4-6": (15.0, 75.0),
+    "claude-sonnet-4-6": (3.0, 15.0),
+    "claude-haiku-4-6": (0.8, 4.0),
     "claude-opus-4-5": (15.0, 75.0),
+    "claude-sonnet-4-5": (3.0, 15.0),
     "claude-haiku-4-5": (0.8, 4.0),
     "claude-3-5-sonnet-latest": (3.0, 15.0),
 }
@@ -52,6 +65,11 @@ ANTHROPIC_VERSION = "2023-06-01"
 
 class ProviderHTTPError(RuntimeError):
     """Non-success HTTP response from a live provider."""
+
+    def __init__(self, message: str, *, status_code: int | None = None, detail: str = "") -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.detail = detail
 
 
 def _post_json(
@@ -70,7 +88,9 @@ def _post_json(
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")[:500]
         raise ProviderHTTPError(
-            f"HTTP {exc.code} from {url}: {detail or exc.reason}"
+            f"HTTP {exc.code} from {url}: {detail or exc.reason}",
+            status_code=exc.code,
+            detail=detail,
         ) from exc
     except urllib.error.URLError as exc:
         raise ProviderHTTPError(f"Request to {url} failed: {exc.reason}") from exc
@@ -80,11 +100,119 @@ def _post_json(
     return data
 
 
-def _openai_uses_max_completion_tokens(model: str) -> bool:
-    lowered = model.lower()
-    if lowered.startswith("o1") or lowered.startswith("o3"):
+def _normalize_model_id(model: str) -> str:
+    lowered = model.strip().lower()
+    if "/" in lowered:
+        lowered = lowered.rsplit("/", 1)[-1]
+    return lowered
+
+
+def _pricing_for_model(model: str, provider: ProviderName) -> tuple[float, float]:
+    normalized = _normalize_model_id(model)
+    exact = PRICING_USD_PER_MTOK.get(normalized)
+    if exact is not None:
+        return exact
+    best_key = ""
+    for key in PRICING_USD_PER_MTOK:
+        if normalized.startswith(key) and len(key) > len(best_key):
+            best_key = key
+    if best_key:
+        return PRICING_USD_PER_MTOK[best_key]
+    return _PROVIDER_DEFAULT_PRICING[provider]
+
+
+def _is_official_openai_base(base_url: str | None) -> bool:
+    if not base_url:
         return True
-    return "reasoning" in lowered
+    lowered = base_url.lower()
+    return "api.openai.com" in lowered
+
+
+def _openai_uses_max_completion_tokens(model: str, base_url: str | None = None) -> bool:
+    normalized = _normalize_model_id(model)
+    if "reasoning" in normalized:
+        return True
+    if any(normalized.startswith(prefix) for prefix in ("o1", "o3", "o4", "o5", "gpt-5", "gpt-6")):
+        return True
+    if normalized.startswith("gpt-4.1") or normalized.startswith("gpt-4o"):
+        return True
+    if _is_official_openai_base(base_url):
+        if normalized.startswith("gpt-3.5") or normalized.startswith("gpt-4-"):
+            return False
+        return True
+    return any(normalized.startswith(prefix) for prefix in ("o1", "o3", "o4", "gpt-5", "gpt-6"))
+
+
+def _openai_chat_completions_url(base_url: str | None) -> str:
+    root = (base_url or "https://api.openai.com/v1").rstrip("/")
+    if root.lower().endswith("/chat/completions"):
+        return root
+    return f"{root}/chat/completions"
+
+
+def _anthropic_messages_url(base_url: str | None) -> str:
+    root = (base_url or "https://api.anthropic.com").rstrip("/")
+    lowered = root.lower()
+    if lowered.endswith("/v1/messages"):
+        return root
+    if lowered.endswith("/v1"):
+        return f"{root}/messages"
+    return f"{root}/v1/messages"
+
+
+def _openai_extract_text_content(content: Any) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for block in content:
+            if isinstance(block, dict):
+                if block.get("type") == "text":
+                    parts.append(str(block.get("text") or ""))
+                elif "text" in block:
+                    parts.append(str(block["text"]))
+            elif isinstance(block, str):
+                parts.append(block)
+        return "".join(parts)
+    return str(content)
+
+
+def _openai_token_param_conflict(detail: str, used_key: str) -> str | None:
+    lowered = detail.lower()
+    if used_key == "max_tokens" and "max_completion_tokens" in lowered:
+        return "max_completion_tokens"
+    if used_key == "max_completion_tokens" and "max_tokens" in lowered and "max_completion_tokens" not in lowered:
+        return "max_tokens"
+    if "unsupported_parameter" in lowered or "unknown parameter" in lowered:
+        if used_key == "max_tokens":
+            return "max_completion_tokens"
+        if used_key == "max_completion_tokens":
+            return "max_tokens"
+    return None
+
+
+def is_retryable_provider_error(exc: BaseException) -> bool:
+    if isinstance(exc, ProviderHTTPError):
+        code = exc.status_code
+        if code is None:
+            return False
+        if code in (408, 409, 429):
+            return True
+        if code >= 500:
+            return True
+        return False
+    if isinstance(exc, urllib.error.URLError):
+        return True
+    return False
+
+
+def is_fatal_provider_error(exc: BaseException) -> bool:
+    if isinstance(exc, ProviderHTTPError):
+        code = exc.status_code
+        return code in (400, 401, 403, 404) if code is not None else False
+    return False
 
 
 ToolProtocol = Literal["native", "json-block"]
@@ -277,17 +405,31 @@ class LLMRunner:
         self.tool_protocol: ToolProtocol = tool_protocol
         self.messages: list[dict[str, Any]] = []
         self.cumulative_cost_usd: float = 0.0
+        self._openai_token_param: str | None = None
+        self._anthropic_pending_tool_results: list[dict[str, Any]] = []
 
     def _pricing(self) -> tuple[float, float]:
-        return PRICING_USD_PER_MTOK.get(self.model, _PROVIDER_DEFAULT_PRICING[self.provider])
+        return _pricing_for_model(self.model, self.provider)
 
     def _compute_cost_usd(
         self,
         input_tokens: int,
         output_tokens: int,
         cached_input_tokens: int = 0,
+        *,
+        cache_creation_tokens: int = 0,
     ) -> float:
         in_rate, out_rate = self._pricing()
+        if self.provider == "anthropic":
+            uncached = max(input_tokens, 0)
+            cache_read = max(cached_input_tokens, 0)
+            cache_create = max(cache_creation_tokens, 0)
+            return (
+                (uncached / 1_000_000) * in_rate
+                + (cache_read / 1_000_000) * in_rate * CACHED_INPUT_DISCOUNT
+                + (cache_create / 1_000_000) * in_rate * 1.25
+                + (output_tokens / 1_000_000) * out_rate
+            )
         cached = min(max(cached_input_tokens, 0), max(input_tokens, 0))
         uncached = max(input_tokens - cached, 0)
         cached_rate = in_rate * CACHED_INPUT_DISCOUNT
@@ -296,6 +438,20 @@ class LLMRunner:
             + (cached / 1_000_000) * cached_rate
             + (output_tokens / 1_000_000) * out_rate
         )
+
+    def _append_user_message(self, user_prompt: str) -> None:
+        if self.provider == "anthropic" and self._anthropic_pending_tool_results:
+            content: list[Any] = list(self._anthropic_pending_tool_results)
+            content.append({"type": "text", "text": user_prompt})
+            self.messages.append({"role": "user", "content": content})
+            self._anthropic_pending_tool_results = []
+            return
+        if self.messages and self.messages[-1].get("role") == "user":
+            last_content = self.messages[-1].get("content")
+            if isinstance(last_content, str) and "[TOOL_RESPONSE]" in last_content:
+                self.messages[-1]["content"] = f"{last_content}\n\n{user_prompt}"
+                return
+        self.messages.append({"role": "user", "content": user_prompt})
 
     def _call_anthropic(
         self,
@@ -313,7 +469,6 @@ class LLMRunner:
         if self.tool_manifest and self.tool_protocol == "native":
             payload["tools"] = manifest_to_anthropic_tools(self.tool_manifest)
 
-        root = (self.anthropic_base_url or "https://api.anthropic.com").rstrip("/")
         headers: dict[str, str] = {
             "anthropic-version": ANTHROPIC_VERSION,
             "content-type": "application/json",
@@ -321,7 +476,7 @@ class LLMRunner:
         if api_key and api_key.strip() and api_key.strip().upper() != "EMPTY":
             headers["x-api-key"] = api_key.strip()
 
-        data = _post_json(f"{root}/v1/messages", payload, headers)
+        data = _post_json(_anthropic_messages_url(self.anthropic_base_url), payload, headers)
         raw_content = data.get("content") or []
         parts: list[str] = []
         tool_calls: list[ToolCall] = []
@@ -358,14 +513,17 @@ class LLMRunner:
             assistant_msg = {"role": "assistant", "content": assistant_text}
 
         usage = data.get("usage") or {}
-        cached = int(usage.get("cache_read_input_tokens") or 0)
-        if not cached:
-            cached = int(usage.get("cache_creation_input_tokens") or 0)
+        input_raw = int(usage.get("input_tokens") or 0)
+        cache_read = int(usage.get("cache_read_input_tokens") or 0)
+        cache_create = int(usage.get("cache_creation_input_tokens") or 0)
+        total_input = input_raw + cache_read + cache_create
+        self._last_anthropic_input_raw = input_raw
+        self._last_cache_creation_tokens = cache_create
         return (
             assistant_text,
-            int(usage.get("input_tokens") or 0),
+            total_input,
             int(usage.get("output_tokens") or 0),
-            cached,
+            cache_read,
             tool_calls,
             assistant_msg,
         )
@@ -380,7 +538,6 @@ class LLMRunner:
             if not api_key:
                 raise RuntimeError("OPENAI_API_KEY is required for live OpenAI-compatible runs.")
 
-        root = (self.base_url or "https://api.openai.com/v1").rstrip("/")
         messages: list[dict[str, Any]] = []
         if self.system_prompt:
             messages.append({"role": "system", "content": self.system_prompt})
@@ -394,26 +551,43 @@ class LLMRunner:
             payload["tools"] = manifest_to_openai_tools(self.tool_manifest)
             payload["tool_choice"] = "auto"
 
-        if _openai_uses_max_completion_tokens(self.model):
-            payload["max_completion_tokens"] = self.max_output_tokens
+        if self._openai_token_param == "max_completion_tokens":
+            token_key = "max_completion_tokens"
+        elif self._openai_token_param == "max_tokens":
+            token_key = "max_tokens"
+        elif _openai_uses_max_completion_tokens(self.model, self.base_url):
+            token_key = "max_completion_tokens"
         else:
-            payload["max_tokens"] = self.max_output_tokens
+            token_key = "max_tokens"
+        payload[token_key] = self.max_output_tokens
 
         headers: dict[str, str] = {"Content-Type": "application/json"}
         if api_key and api_key.strip() and api_key.strip().upper() != "EMPTY":
             headers["Authorization"] = f"Bearer {api_key.strip()}"
 
-        data = _post_json(f"{root}/chat/completions", payload, headers)
+        url = _openai_chat_completions_url(self.base_url)
+        try:
+            data = _post_json(url, payload, headers)
+        except ProviderHTTPError as exc:
+            if exc.status_code == 400:
+                alt = _openai_token_param_conflict(exc.detail or str(exc), token_key)
+                if alt and alt != token_key:
+                    payload.pop(token_key, None)
+                    payload[alt] = self.max_output_tokens
+                    self._openai_token_param = alt
+                    data = _post_json(url, payload, headers)
+                else:
+                    raise
+            else:
+                raise
         choices = data.get("choices") or [{}]
         choice = choices[0] if isinstance(choices[0], dict) else {}
         message = choice.get("message") or {}
         content = message.get("content")
         if content is None:
             text = ""
-        elif isinstance(content, str):
-            text = content
         else:
-            text = str(content)
+            text = _openai_extract_text_content(content)
 
         tool_calls: list[ToolCall] = []
         raw_tcs = message.get("tool_calls") or []
@@ -476,29 +650,47 @@ class LLMRunner:
         )
 
     def run_turn(self, user_prompt: str) -> TurnCompletion:
-        self.messages.append({"role": "user", "content": user_prompt})
+        snapshot_len = len(self.messages)
+        self._append_user_message(user_prompt)
         started = time.perf_counter()
-        if self.provider == "anthropic":
-            (
-                assistant_text,
-                input_tokens,
-                output_tokens,
-                cached_input_tokens,
-                tool_calls,
-                assistant_msg,
-            ) = self._call_anthropic()
-        else:
-            (
-                assistant_text,
-                input_tokens,
-                output_tokens,
-                cached_input_tokens,
-                tool_calls,
-                assistant_msg,
-            ) = self._call_openai()
+        cache_creation_tokens = 0
+        try:
+            if self.provider == "anthropic":
+                self._last_cache_creation_tokens = 0
+                (
+                    assistant_text,
+                    input_tokens,
+                    output_tokens,
+                    cached_input_tokens,
+                    tool_calls,
+                    assistant_msg,
+                ) = self._call_anthropic()
+                cache_creation_tokens = getattr(self, "_last_cache_creation_tokens", 0)
+            else:
+                (
+                    assistant_text,
+                    input_tokens,
+                    output_tokens,
+                    cached_input_tokens,
+                    tool_calls,
+                    assistant_msg,
+                ) = self._call_openai()
+        except Exception:
+            del self.messages[snapshot_len:]
+            raise
         latency_ms = (time.perf_counter() - started) * 1000.0
         self.messages.append(assistant_msg)
-        turn_cost = self._compute_cost_usd(input_tokens, output_tokens, cached_input_tokens)
+        billable_input = (
+            getattr(self, "_last_anthropic_input_raw", input_tokens)
+            if self.provider == "anthropic"
+            else input_tokens
+        )
+        turn_cost = self._compute_cost_usd(
+            billable_input,
+            output_tokens,
+            cached_input_tokens,
+            cache_creation_tokens=cache_creation_tokens,
+        )
         self.cumulative_cost_usd += turn_cost
         return TurnCompletion(
             assistant_text=assistant_text,
@@ -533,21 +725,18 @@ class LLMRunner:
             elif self.provider == "anthropic" and isinstance(last.get("content"), list):
                 tool_use_blocks = [b for b in last["content"] if isinstance(b, dict) and b.get("type") == "tool_use"]
                 if tool_use_blocks:
-                    self.messages.append(
-                        {
-                            "role": "user",
-                            "content": [
-                                {
-                                    "type": "tool_result",
-                                    "tool_use_id": b.get("id", "rejected"),
-                                    "is_error": True,
-                                    "content": json.dumps(
-                                        {"status": "rejected_by_precommit_gate", "committed": False}
-                                    ),
-                                }
-                                for b in tool_use_blocks
-                            ],
-                        }
+                    self._anthropic_pending_tool_results.extend(
+                        [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": b.get("id", "rejected"),
+                                "is_error": True,
+                                "content": json.dumps(
+                                    {"status": "rejected_by_precommit_gate", "committed": False}
+                                ),
+                            }
+                            for b in tool_use_blocks
+                        ]
                     )
         return self.run_turn(feedback_prompt)
 
@@ -574,18 +763,15 @@ class LLMRunner:
                     )
                 return
             if self.provider == "anthropic":
-                self.messages.append(
-                    {
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "tool_result",
-                                "tool_use_id": tc.call_id or "toolu_0",
-                                "content": serialized,
-                            }
-                            for tc in tool_calls
-                        ],
-                    }
+                self._anthropic_pending_tool_results.extend(
+                    [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": tc.call_id or "toolu_0",
+                            "content": serialized,
+                        }
+                        for tc in tool_calls
+                    ]
                 )
                 return
         self.messages.append(
@@ -865,7 +1051,8 @@ def runner_from_env(
     model: str | None = None,
     base_url: str | None = None,
 ) -> LLMRunner | SimulatedRunner:
-    if sim or os.environ.get("DYNO_MODE", "mock").lower() == "mock":
+    mode = os.environ.get("DYNO_MODE", "sim").strip().lower()
+    if sim or mode in ("mock", "sim"):
         return SimulatedRunner()
     chosen_provider: ProviderName = provider or _env_provider()
     return LLMRunner(provider=chosen_provider, model=model, base_url=base_url)
