@@ -130,7 +130,7 @@ def test_compare_chart_full_kpi_grid_and_tables(tmp_path: Path) -> None:
     assert "None" not in html
 
     expected_labels = [
-        "PolyScore Head-to-Head",
+        "Head-to-Head",
         "Structural Torque",
         "Thermal Grade &amp; Multiplier",
         "Load Stage",

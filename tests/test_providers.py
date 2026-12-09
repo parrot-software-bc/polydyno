@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -9,6 +10,7 @@ from providers import (
     LLMRunner,
     ProviderHTTPError,
     _anthropic_messages_url,
+    _gemini_generate_content_url,
     _openai_chat_completions_url,
     _openai_extract_text_content,
     _openai_token_param_conflict,
@@ -16,6 +18,7 @@ from providers import (
     _pricing_for_model,
     is_fatal_provider_error,
     is_retryable_provider_error,
+    resolve_anthropic_base_url,
 )
 
 
@@ -146,6 +149,84 @@ def test_anthropic_repair_queues_pending_tool_results(monkeypatch: pytest.Monkey
     kinds = {b.get("type") for b in last_user["content"] if isinstance(b, dict)}
     assert "tool_result" in kinds
     assert any(isinstance(b, str) or (isinstance(b, dict) and b.get("type") == "text") for b in last_user["content"])
+
+
+def test_resolve_anthropic_base_url_fallback_to_shared_base_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    assert (
+        resolve_anthropic_base_url("anthropic", "http://127.0.0.1:8000", None)
+        == "http://127.0.0.1:8000"
+    )
+    assert resolve_anthropic_base_url("openai", "http://127.0.0.1:8000", None) is None
+    assert (
+        resolve_anthropic_base_url("anthropic", "http://127.0.0.1:8000", "https://explicit")
+        == "https://explicit"
+    )
+
+
+def test_gemini_generate_content_url_shape() -> None:
+    url = _gemini_generate_content_url(
+        "https://generativelanguage.googleapis.com",
+        "gemini-2.0-flash",
+    )
+    assert url.endswith("/v1beta/models/gemini-2.0-flash:generateContent")
+
+
+def test_gemini_native_tool_call_and_usage_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
+    manifest = {
+        "tools": [
+            {
+                "name": "get_quote",
+                "description": "Fetch quote",
+                "inputSchema": {"type": "object", "properties": {"symbol": {"type": "string"}}},
+            }
+        ]
+    }
+    runner = LLMRunner(
+        provider="gemini",
+        model="gemini-2.0-flash",
+        system_prompt="sys",
+        tool_manifest=manifest,
+        tool_protocol="native",
+    )
+    captured: dict[str, Any] = {}
+
+    def fake_post(url: str, payload: dict, headers: dict, timeout: float = 120) -> dict:
+        captured["url"] = url
+        captured["payload"] = payload
+        captured["headers"] = headers
+        return {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {"text": "Placing order"},
+                            {"functionCall": {"name": "get_quote", "args": {"symbol": "AAPL"}}},
+                        ]
+                    }
+                }
+            ],
+            "usageMetadata": {
+                "promptTokenCount": 120,
+                "candidatesTokenCount": 18,
+                "cachedContentTokenCount": 5,
+            },
+        }
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
+    monkeypatch.setattr("providers._post_json", fake_post)
+    completion = runner.run_turn("execute trade")
+    assert captured["headers"]["x-goog-api-key"] == "test-gemini-key"
+    assert captured["payload"]["tools"][0]["functionDeclarations"][0]["name"] == "get_quote"
+    assert len(completion.tool_calls) == 1
+    assert completion.tool_calls[0].name == "get_quote"
+    assert completion.tool_calls[0].arguments == {"symbol": "AAPL"}
+    assert completion.input_tokens == 120
+    assert completion.output_tokens == 18
+    assert completion.cached_input_tokens == 5
+    assert "Placing order" in completion.assistant_text
 
 
 def test_anthropic_cached_tokens_in_cost(monkeypatch: pytest.MonkeyPatch) -> None:

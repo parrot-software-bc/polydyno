@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "polydyno"
-version = "0.3.2"
+version = "0.4.0"
 description = "Polydyno — 50-turn SQL schema drift and Cylinder 4 MCP tool-call benchmarks (PolyScore, Eddy-Current load, tamper-evident workloads)."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -27,6 +27,7 @@ dependencies = [
     "pydantic==2.14.1",
     "python-dotenv==1.2.4",
     "sqlglot==30.24.0",
+    "tiktoken>=0.7.0",
 ]
 
 [project.scripts]
@@ -47,6 +48,7 @@ py-modules = [
     "autopsy",
     "bundle_paths",
     "dyno_test",
+    "floor_tokens",
     "mcp_validator",
     "mcp_workload",
     "polydyno",

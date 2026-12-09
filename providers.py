@@ -18,11 +18,12 @@ from pydantic import BaseModel, Field
 
 load_dotenv()
 
-ProviderName = Literal["anthropic", "openai"]
+ProviderName = Literal["anthropic", "openai", "gemini"]
 
 DEFAULT_MODELS: dict[ProviderName, str] = {
     "anthropic": "claude-sonnet-4-5",
     "openai": "gpt-4.1",
+    "gemini": "gemini-2.0-flash",
 }
 
 # USD per 1M tokens (input, output) — indicative 2026 list pricing for cost estimates.
@@ -51,11 +52,18 @@ PRICING_USD_PER_MTOK: dict[str, tuple[float, float]] = {
     "claude-sonnet-4-5": (3.0, 15.0),
     "claude-haiku-4-5": (0.8, 4.0),
     "claude-3-5-sonnet-latest": (3.0, 15.0),
+    # Google Gemini (indicative)
+    "gemini-2.5-pro": (1.25, 10.0),
+    "gemini-2.5-flash": (0.15, 0.6),
+    "gemini-2.0-flash": (0.1, 0.4),
+    "gemini-1.5-pro": (1.25, 5.0),
+    "gemini-1.5-flash": (0.075, 0.3),
 }
 
 _PROVIDER_DEFAULT_PRICING: dict[ProviderName, tuple[float, float]] = {
     "anthropic": (3.0, 15.0),
     "openai": (2.0, 8.0),
+    "gemini": (0.1, 0.4),
 }
 
 CACHED_INPUT_DISCOUNT = 0.5
@@ -158,6 +166,41 @@ def _anthropic_messages_url(base_url: str | None) -> str:
     if lowered.endswith("/v1"):
         return f"{root}/messages"
     return f"{root}/v1/messages"
+
+
+def resolve_anthropic_base_url(
+    provider: ProviderName,
+    base_url: str | None,
+    anthropic_base_url: str | None,
+) -> str | None:
+    """Explicit Anthropic URL wins; else env; else shared --base-url when provider is anthropic."""
+    if anthropic_base_url:
+        return anthropic_base_url
+    env = os.environ.get("ANTHROPIC_BASE_URL")
+    if env:
+        return env
+    if provider == "anthropic" and base_url:
+        return base_url
+    return None
+
+
+def _gemini_api_root(base_url: str | None) -> str:
+    return (
+        (base_url or os.environ.get("GEMINI_BASE_URL") or "https://generativelanguage.googleapis.com")
+        .rstrip("/")
+    )
+
+
+def _gemini_generate_content_url(base_url: str | None, model: str) -> str:
+    root = _gemini_api_root(base_url)
+    model_id = model.strip()
+    if model_id.startswith("models/"):
+        resource = model_id
+    else:
+        resource = f"models/{model_id}"
+    if resource.endswith(":generateContent"):
+        return f"{root}/v1beta/{resource}"
+    return f"{root}/v1beta/{resource}:generateContent"
 
 
 def _openai_extract_text_content(content: Any) -> str:
@@ -359,6 +402,19 @@ def manifest_to_anthropic_tools(manifest: dict[str, Any]) -> list[dict[str, Any]
     return tools
 
 
+def manifest_to_gemini_function_declarations(manifest: dict[str, Any]) -> list[dict[str, Any]]:
+    decls: list[dict[str, Any]] = []
+    for item in manifest.get("tools") or []:
+        decls.append(
+            {
+                "name": item["name"],
+                "description": item.get("description", ""),
+                "parameters": item.get("inputSchema") or {"type": "object", "properties": {}},
+            }
+        )
+    return decls
+
+
 def manifest_to_openai_tools(manifest: dict[str, Any]) -> list[dict[str, Any]]:
     tools: list[dict[str, Any]] = []
     for item in manifest.get("tools") or []:
@@ -398,8 +454,13 @@ class LLMRunner:
         )
         self.max_output_tokens = max_output_tokens
         self.base_url = base_url or os.environ.get("OPENAI_BASE_URL") or None
-        self.anthropic_base_url = (
-            anthropic_base_url or os.environ.get("ANTHROPIC_BASE_URL") or None
+        self.anthropic_base_url = resolve_anthropic_base_url(
+            provider,
+            base_url,
+            anthropic_base_url,
+        )
+        self.gemini_base_url = (
+            _gemini_api_root(base_url) if provider == "gemini" else None
         )
         self.tool_manifest = tool_manifest
         self.tool_protocol: ToolProtocol = tool_protocol
@@ -407,6 +468,7 @@ class LLMRunner:
         self.cumulative_cost_usd: float = 0.0
         self._openai_token_param: str | None = None
         self._anthropic_pending_tool_results: list[dict[str, Any]] = []
+        self._gemini_pending_function_responses: list[dict[str, Any]] = []
 
     def _pricing(self) -> tuple[float, float]:
         return _pricing_for_model(self.model, self.provider)
@@ -440,6 +502,20 @@ class LLMRunner:
         )
 
     def _append_user_message(self, user_prompt: str) -> None:
+        if self.provider == "gemini":
+            if self._gemini_pending_function_responses:
+                parts: list[dict[str, Any]] = list(self._gemini_pending_function_responses)
+                parts.append({"text": user_prompt})
+                self.messages.append({"role": "user", "parts": parts})
+                self._gemini_pending_function_responses = []
+                return
+            if self.messages and self.messages[-1].get("role") == "user":
+                last_parts = self.messages[-1].get("parts") or []
+                if last_parts and isinstance(last_parts[-1], dict) and "functionResponse" in last_parts[-1]:
+                    self.messages[-1]["parts"] = [*last_parts, {"text": user_prompt}]
+                    return
+            self.messages.append({"role": "user", "parts": [{"text": user_prompt}]})
+            return
         if self.provider == "anthropic" and self._anthropic_pending_tool_results:
             content: list[Any] = list(self._anthropic_pending_tool_results)
             content.append({"type": "text", "text": user_prompt})
@@ -649,6 +725,77 @@ class LLMRunner:
             assistant_msg,
         )
 
+    def _call_gemini(
+        self,
+    ) -> tuple[str, int, int, int, list[ToolCall], dict[str, Any]]:
+        api_key = os.environ.get("GEMINI_API_KEY")
+        if not api_key or not api_key.strip():
+            raise RuntimeError("GEMINI_API_KEY is required for live Gemini runs.")
+        payload: dict[str, Any] = {
+            "contents": list(self.messages),
+            "generationConfig": {"maxOutputTokens": self.max_output_tokens},
+        }
+        if self.system_prompt:
+            payload["systemInstruction"] = {"parts": [{"text": self.system_prompt}]}
+        if self.tool_manifest and self.tool_protocol == "native":
+            decls = manifest_to_gemini_function_declarations(self.tool_manifest)
+            if decls:
+                payload["tools"] = [{"functionDeclarations": decls}]
+
+        headers = {
+            "Content-Type": "application/json",
+            "x-goog-api-key": api_key.strip(),
+        }
+        url = _gemini_generate_content_url(self.gemini_base_url, self.model)
+        data = _post_json(url, payload, headers)
+
+        candidates = data.get("candidates") or []
+        candidate = candidates[0] if candidates and isinstance(candidates[0], dict) else {}
+        content = candidate.get("content") if isinstance(candidate, dict) else {}
+        parts = content.get("parts") if isinstance(content, dict) else []
+        if not isinstance(parts, list):
+            parts = []
+
+        text_parts: list[str] = []
+        tool_calls: list[ToolCall] = []
+        response_parts: list[dict[str, Any]] = []
+        for part in parts:
+            if not isinstance(part, dict):
+                continue
+            if "text" in part:
+                text_parts.append(str(part.get("text") or ""))
+                response_parts.append({"text": str(part.get("text") or "")})
+            elif "functionCall" in part:
+                fc = part.get("functionCall") or {}
+                if not isinstance(fc, dict):
+                    continue
+                name = str(fc.get("name") or "")
+                args = fc.get("args")
+                if isinstance(args, dict):
+                    tool_calls.append(ToolCall(name=name, arguments=args, call_id=name or "fn_0"))
+                else:
+                    tool_calls.append(
+                        ToolCall(
+                            name=name,
+                            arguments={},
+                            call_id=name or "fn_0",
+                            raw_arguments=json.dumps(args) if args is not None else None,
+                            parse_error="Gemini functionCall args was not a JSON object.",
+                        )
+                    )
+                response_parts.append({"functionCall": fc})
+
+        assistant_text = "".join(text_parts)
+        assistant_msg: dict[str, Any] = {"role": "model", "parts": response_parts or [{"text": assistant_text}]}
+
+        usage = data.get("usageMetadata") or {}
+        if not isinstance(usage, dict):
+            usage = {}
+        input_tokens = int(usage.get("promptTokenCount") or 0)
+        output_tokens = int(usage.get("candidatesTokenCount") or 0)
+        cached = int(usage.get("cachedContentTokenCount") or 0)
+        return assistant_text, input_tokens, output_tokens, cached, tool_calls, assistant_msg
+
     def run_turn(self, user_prompt: str) -> TurnCompletion:
         snapshot_len = len(self.messages)
         self._append_user_message(user_prompt)
@@ -666,6 +813,15 @@ class LLMRunner:
                     assistant_msg,
                 ) = self._call_anthropic()
                 cache_creation_tokens = getattr(self, "_last_cache_creation_tokens", 0)
+            elif self.provider == "gemini":
+                (
+                    assistant_text,
+                    input_tokens,
+                    output_tokens,
+                    cached_input_tokens,
+                    tool_calls,
+                    assistant_msg,
+                ) = self._call_gemini()
             else:
                 (
                     assistant_text,
@@ -738,6 +894,23 @@ class LLMRunner:
                             for b in tool_use_blocks
                         ]
                     )
+            elif self.provider == "gemini" and last.get("role") == "model":
+                for part in last.get("parts") or []:
+                    if isinstance(part, dict) and "functionCall" in part:
+                        fc = part.get("functionCall") or {}
+                        if not isinstance(fc, dict):
+                            continue
+                        self._gemini_pending_function_responses.append(
+                            {
+                                "functionResponse": {
+                                    "name": str(fc.get("name") or "rejected"),
+                                    "response": {
+                                        "status": "rejected_by_precommit_gate",
+                                        "committed": False,
+                                    },
+                                }
+                            }
+                        )
         return self.run_turn(feedback_prompt)
 
     def append_tool_result(
@@ -774,6 +947,25 @@ class LLMRunner:
                     ]
                 )
                 return
+            if self.provider == "gemini":
+                try:
+                    response_obj: Any = (
+                        json.loads(serialized) if isinstance(serialized, str) else tool_result_payload
+                    )
+                except json.JSONDecodeError:
+                    response_obj = {"result": serialized}
+                if not isinstance(response_obj, dict):
+                    response_obj = {"result": response_obj}
+                for tc in tool_calls:
+                    self._gemini_pending_function_responses.append(
+                        {
+                            "functionResponse": {
+                                "name": tc.name,
+                                "response": response_obj,
+                            }
+                        }
+                    )
+                return
         self.messages.append(
             {
                 "role": "user",
@@ -791,6 +983,16 @@ class LLMRunner:
     ) -> None:
         """Rebase turn history to the committed (user_prompt, assistant) exchange."""
         del self.messages[snapshot_len:]
+        if self.provider == "gemini":
+            self.messages.append({"role": "user", "parts": [{"text": user_prompt}]})
+            if final_assistant_message is not None:
+                msg = dict(final_assistant_message)
+                if msg.get("role") == "assistant":
+                    msg["role"] = "model"
+                self.messages.append(msg)
+            else:
+                self.messages.append({"role": "model", "parts": [{"text": final_assistant_text}]})
+            return
         self.messages.append({"role": "user", "content": user_prompt})
         if final_assistant_message is not None:
             self.messages.append(final_assistant_message)
@@ -1062,4 +1264,6 @@ def _env_provider() -> ProviderName:
     raw = os.environ.get("DYNO_PROVIDER", "anthropic").lower()
     if raw == "openai":
         return "openai"
+    if raw == "gemini":
+        return "gemini"
     return "anthropic"

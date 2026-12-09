@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from datetime import datetime, timezone
@@ -78,7 +79,10 @@ PRE_FAILURE_TOKEN_CAP = 100_000
 QUADRATIC_BLOAT_INPUT_MIN = 22_000
 QUADRATIC_BLOAT_IO_RATIO = 22.0
 RECOVERY_PENALTY_COEFFICIENT = 1.25
-EFFECTIVE_THERMAL_FLOOR = 0.45
+EFFECTIVE_THERMAL_FLOOR = 0.45  # legacy v1.0 effective thermal only
+V2_THERMAL_MIN = 0.20
+SCORING_VERSION_V2 = "2.0"
+SHEET_SEAL_SCHEMA = "polycracker-dyno/sheet-seal/v1"
 
 
 class TurnRecord(BaseModel):
@@ -118,6 +122,8 @@ class DynoRunSheet(BaseModel):
     structural_torque: int | None = None
     thermal_grade: str | None = None
     polyscore: int | None = None
+    scoring_version: str | None = None
+    run_integrity_sha256: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -236,7 +242,26 @@ def _avg_retention_fraction(turns: list[TurnRecord]) -> float:
     return sum(fractions) / len(fractions)
 
 
-def _turn_bsfc_bloat(
+def sheet_scoring_version(sheet: DynoRunSheet) -> str:
+    """Legacy sheets without explicit version are scored as v1.0."""
+    if sheet.scoring_version:
+        return str(sheet.scoring_version)
+    meta = sheet.metadata.get("scoring_version")
+    if meta:
+        return str(meta)
+    return "1.0"
+
+
+def _turn1_floor_tokens(sheet: DynoRunSheet) -> int:
+    raw = sheet.metadata.get("raw_turn1_floor_tokens")
+    if raw is not None:
+        return max(1, int(raw))
+    if sheet.turns:
+        return max(1, int(sheet.turns[0].input_tokens))
+    return 1
+
+
+def _turn_bsfc_bloat_v1(
     input_tokens: int,
     output_tokens: int,
     *,
@@ -256,14 +281,24 @@ def _turn_bsfc_bloat(
     )
 
 
+def _turn_bsfc_bloat_v2(input_tokens: int, floor_tokens: int) -> bool:
+    excess = input_tokens - floor_tokens
+    threshold = max(10_000, int(0.75 * floor_tokens))
+    return excess > threshold
+
+
 def _refresh_turn_bsfc_flags(sheet: DynoRunSheet) -> None:
     """Recompute per-turn BSFC multiplier and bloat flags (for rescoring saved sheets)."""
-    track = str(sheet.metadata.get("track", "sql"))
+    if sheet_scoring_version(sheet) == "1.0":
+        for row in sheet.turns:
+            out = max(row.output_tokens, 0)
+            row.token_multiplier = row.input_tokens / max(out, 1)
+        return
+    floor_tokens = _turn1_floor_tokens(sheet)
     for row in sheet.turns:
         out = max(row.output_tokens, 0)
-        artifact_tokens = max(out, 1)
-        row.token_multiplier = row.input_tokens / artifact_tokens
-        row.thermal_bloat = _turn_bsfc_bloat(row.input_tokens, row.output_tokens, track=track)
+        row.token_multiplier = row.input_tokens / max(out, 1)
+        row.thermal_bloat = _turn_bsfc_bloat_v2(row.input_tokens, floor_tokens)
 
 
 def _compute_bsfc_aggregate(sheet: DynoRunSheet) -> dict[str, float | int]:
@@ -413,33 +448,42 @@ def compute_structural_torque(sheet: DynoRunSheet) -> int:
     return max(0, min(1000, net_torque))
 
 
-def compute_effective_thermal(sheet: DynoRunSheet) -> tuple[str, float]:
-    """Return (thermal_grade, effective_thermal_multiplier) with recovery token overhead penalty."""
-    base_grade = compute_thermal_grade(sheet)
-    base_mult = thermal_grade_multiplier(base_grade)
-    total_retries, total_cascading, total_recovery_tokens, _, _, _ = _recovery_totals(sheet)
-    if total_retries == 0 and total_cascading == 0 and total_recovery_tokens == 0:
-        return base_grade, base_mult
-
-    total_in = sum(row.input_tokens for row in sheet.turns)
-    if total_in > LEAN_RUN_INPUT_BUDGET:
-        pre_failure_base = min(_pre_failure_token_base(sheet), PRE_FAILURE_TOKEN_CAP)
-        recovery_overhead_ratio = total_recovery_tokens / max(pre_failure_base, 1)
-    else:
-        turns = sheet.turns
-        total_tokens = sum(row.input_tokens + row.output_tokens for row in turns)
-        base_turn_tokens = max(1, total_tokens - total_recovery_tokens)
-        recovery_overhead_ratio = total_recovery_tokens / base_turn_tokens
-    penalized_mult = max(
-        EFFECTIVE_THERMAL_FLOOR,
-        base_mult - (recovery_overhead_ratio * RECOVERY_PENALTY_COEFFICIENT),
-    )
-    penalized_grade = _multiplier_to_thermal_grade(penalized_mult)
-    return penalized_grade, penalized_mult
+def thermal_grade_from_multiplier(mult: float) -> str:
+    """Display letter grade from continuous v2.0 thermal multiplier."""
+    if mult >= 1.01:
+        return "A+"
+    if mult >= 0.90:
+        return "A"
+    if mult >= 0.80:
+        return "B"
+    if mult >= 0.65:
+        return "C"
+    if mult >= 0.50:
+        return "D"
+    return "F"
 
 
-def compute_thermal_grade(sheet: DynoRunSheet) -> str:
-    """PolyScore thermal letter grade from BSFC / cumulative token burn."""
+def compute_unified_thermal_multiplier(sheet: DynoRunSheet) -> float:
+    """Scale-invariant continuous thermal multiplier (PolyScore v2.0)."""
+    turns = sheet.turns
+    if not turns:
+        return 0.30
+    floor_tokens = _turn1_floor_tokens(sheet)
+    inputs = [t.input_tokens for t in turns]
+    excess_avg = (sum(inputs) / len(inputs)) - floor_tokens
+    excess_peak = max(inputs) - floor_tokens
+    x_val = max(0.0, 0.65 * excess_avg + 0.35 * excess_peak)
+    m_base = 0.30 + (0.70 / (1.0 + (x_val / 15000.0) ** 1.3))
+    if excess_avg <= 1000 and excess_peak <= 3000:
+        tight_avg = max(0.0, 1.0 - excess_avg / 1000.0)
+        tight_peak = max(0.0, 1.0 - excess_peak / 3000.0)
+        bonus = 0.05 * tight_avg * tight_peak
+        m_base = min(1.05, m_base + bonus)
+    return min(1.05, max(0.30, m_base))
+
+
+def compute_thermal_grade_v1(sheet: DynoRunSheet) -> str:
+    """Legacy v1.0 thermal ladder (track-aware)."""
     turns = sheet.turns
     if not turns:
         return "F"
@@ -448,11 +492,8 @@ def compute_thermal_grade(sheet: DynoRunSheet) -> str:
     yield_ratio = float(agg["yield_ratio"])
     bloat_frac = float(agg["bloat_frac"])
     avg_eff = sum(row.thermal_efficiency_ratio for row in turns) / len(turns)
-
     track = str(sheet.metadata.get("track", "sql"))
     if track == "mcp":
-        # Dedicated MCP thermal profile calibrated for concise (~40-150 tok) tool-call outputs
-        # while preserving the exact 150k/250k/450k/1.1M input runaway caps and bloat cutoffs.
         if yield_ratio < 0.0020 or bloat_frac >= 0.55:
             return "F"
         if total_in > CONTEXT_RUNAWAY_INPUT_CAP or yield_ratio < 0.0035 or bloat_frac >= 0.45:
@@ -466,7 +507,6 @@ def compute_thermal_grade(sheet: DynoRunSheet) -> str:
         if total_in <= LEAN_RUN_INPUT_BUDGET and yield_ratio >= 0.0080:
             return "A"
         return "B"
-
     if yield_ratio < 0.025 or bloat_frac >= 0.55:
         return "F"
     if total_in > CONTEXT_RUNAWAY_INPUT_CAP or yield_ratio < 0.035 or bloat_frac >= 0.45:
@@ -480,6 +520,58 @@ def compute_thermal_grade(sheet: DynoRunSheet) -> str:
     if total_in <= LEAN_RUN_INPUT_BUDGET and yield_ratio >= 0.05:
         return "A"
     return "B"
+
+
+def compute_thermal_grade(sheet: DynoRunSheet) -> str:
+    """Thermal display letter (v2.0 from unified multiplier; v1.0 from legacy ladder)."""
+    if sheet_scoring_version(sheet) == "1.0":
+        return compute_thermal_grade_v1(sheet)
+    return thermal_grade_from_multiplier(compute_unified_thermal_multiplier(sheet))
+
+
+def compute_effective_thermal(sheet: DynoRunSheet) -> tuple[str, float]:
+    """Return (thermal_grade, effective_thermal_multiplier) with recovery token overhead penalty."""
+    if sheet_scoring_version(sheet) == "1.0":
+        base_grade = compute_thermal_grade_v1(sheet)
+        base_mult = thermal_grade_multiplier(base_grade)
+        total_retries, total_cascading, total_recovery_tokens, _, _, _ = _recovery_totals(sheet)
+        if total_retries == 0 and total_cascading == 0 and total_recovery_tokens == 0:
+            return base_grade, base_mult
+        total_in = sum(row.input_tokens for row in sheet.turns)
+        if total_in > LEAN_RUN_INPUT_BUDGET:
+            pre_failure_base = min(_pre_failure_token_base(sheet), PRE_FAILURE_TOKEN_CAP)
+            recovery_overhead_ratio = total_recovery_tokens / max(pre_failure_base, 1)
+        else:
+            turns = sheet.turns
+            total_tokens = sum(row.input_tokens + row.output_tokens for row in turns)
+            base_turn_tokens = max(1, total_tokens - total_recovery_tokens)
+            recovery_overhead_ratio = total_recovery_tokens / base_turn_tokens
+        penalized_mult = max(
+            EFFECTIVE_THERMAL_FLOOR,
+            base_mult - (recovery_overhead_ratio * RECOVERY_PENALTY_COEFFICIENT),
+        )
+        penalized_grade = _multiplier_to_thermal_grade(penalized_mult)
+        return penalized_grade, penalized_mult
+
+    m_base = compute_unified_thermal_multiplier(sheet)
+    total_retries, total_cascading, total_recovery_tokens, _, _, _ = _recovery_totals(sheet)
+    if total_retries == 0 and total_cascading == 0 and total_recovery_tokens == 0:
+        return thermal_grade_from_multiplier(m_base), m_base
+
+    total_in = sum(row.input_tokens for row in sheet.turns)
+    if total_in > LEAN_RUN_INPUT_BUDGET:
+        pre_failure_base = min(_pre_failure_token_base(sheet), PRE_FAILURE_TOKEN_CAP)
+        recovery_overhead_ratio = total_recovery_tokens / max(pre_failure_base, 1)
+    else:
+        turns = sheet.turns
+        total_tokens = sum(row.input_tokens + row.output_tokens for row in turns)
+        base_turn_tokens = max(1, total_tokens - total_recovery_tokens)
+        recovery_overhead_ratio = total_recovery_tokens / base_turn_tokens
+    penalized_mult = min(
+        m_base,
+        max(V2_THERMAL_MIN, m_base - (recovery_overhead_ratio * RECOVERY_PENALTY_COEFFICIENT)),
+    )
+    return thermal_grade_from_multiplier(penalized_mult), penalized_mult
 
 
 def thermal_grade_multiplier(thermal_grade: str) -> float:
@@ -526,6 +618,8 @@ def _output_efficiency_totals(sheet: DynoRunSheet) -> dict[str, Any]:
 
 
 def finalize_polyscore(sheet: DynoRunSheet) -> None:
+    sheet.scoring_version = SCORING_VERSION_V2
+    sheet.metadata["scoring_version"] = SCORING_VERSION_V2
     _refresh_turn_bsfc_flags(sheet)
     agg = _compute_bsfc_aggregate(sheet)
     pre_failure = _pre_failure_token_base(sheet)
@@ -561,6 +655,136 @@ def finalize_polyscore(sheet: DynoRunSheet) -> None:
         sheet.thermal_grade,
         thermal_multiplier_override=effective_mult,
     )
+    sheet.run_integrity_sha256 = compute_run_integrity_sha256(sheet)
+
+
+def _seal_turn_tuples(sheet: DynoRunSheet) -> list[list[Any]]:
+    return [
+        [
+            row.turn,
+            row.input_tokens,
+            row.output_tokens,
+            row.invariant_intact,
+            row.retention_score,
+            row.repair_attempts,
+            row.recovery_tokens,
+            row.cascading_regressions,
+        ]
+        for row in sheet.turns
+    ]
+
+
+def sheet_seal_canonical_dict(sheet: DynoRunSheet) -> dict[str, Any]:
+    load = str(sheet.metadata.get("load", sheet.metadata.get("profile", "stage2")))
+    track = str(sheet.metadata.get("track", "sql"))
+    eff_raw = sheet.metadata.get("effective_thermal_multiplier")
+    eff_mult = round(float(eff_raw if eff_raw is not None else 0.0), 4)
+    floor_tok = sheet.metadata.get("raw_turn1_floor_tokens")
+    floor_label = sheet.metadata.get("floor_tokenizer") or ""
+    return {
+        "seal_schema": SHEET_SEAL_SCHEMA,
+        "scoring_version": sheet.scoring_version or sheet_scoring_version(sheet),
+        "workload_verification_hash": sheet.workload_verification_hash or "",
+        "track": track,
+        "load": load,
+        "provider": sheet.provider,
+        "model": sheet.model,
+        "raw_turn1_floor_tokens": int(floor_tok) if floor_tok is not None else 0,
+        "floor_tokenizer": str(floor_label),
+        "turns": _seal_turn_tuples(sheet),
+        "structural_torque": int(sheet.structural_torque or 0),
+        "thermal_grade": str(sheet.thermal_grade or "F"),
+        "effective_thermal_multiplier": eff_mult,
+        "polyscore": int(sheet.polyscore or 0),
+    }
+
+
+def compute_run_integrity_sha256(sheet: DynoRunSheet) -> str:
+    payload = sheet_seal_canonical_dict(sheet)
+    blob = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def recompute_scores_from_turns(sheet: DynoRunSheet) -> tuple[int, str, float, int]:
+    """Re-run scoring math on turn telemetry (v2.0 path)."""
+    work = sheet.model_copy(deep=True)
+    work.scoring_version = SCORING_VERSION_V2
+    work.structural_torque = None
+    work.thermal_grade = None
+    work.polyscore = None
+    work.run_integrity_sha256 = None
+    _refresh_turn_bsfc_flags(work)
+    torque = compute_structural_torque(work)
+    grade, effective_mult = compute_effective_thermal(work)
+    polyscore = calculate_polyscore(
+        torque,
+        grade,
+        thermal_multiplier_override=effective_mult,
+    )
+    return torque, grade, round(effective_mult, 4), polyscore
+
+
+def verify_sheet_integrity(sheet: DynoRunSheet) -> tuple[bool, list[str]]:
+    errors: list[str] = []
+    stored_seal = (sheet.run_integrity_sha256 or "").strip()
+    if not stored_seal:
+        errors.append("missing run_integrity_sha256 (legacy or unsigned sheet)")
+        return False, errors
+
+    expected_seal = compute_run_integrity_sha256(sheet)
+    if stored_seal != expected_seal:
+        errors.append("run_integrity_sha256 does not match recomputed seal digest")
+
+    version = sheet_scoring_version(sheet)
+    if version != SCORING_VERSION_V2:
+        if errors:
+            return False, errors
+        return True, []
+
+    torque, grade, eff_mult, polyscore = recompute_scores_from_turns(sheet)
+    if sheet.structural_torque != torque:
+        errors.append(
+            f"structural_torque mismatch: stored {sheet.structural_torque}, recomputed {torque}"
+        )
+    stored_eff = sheet.metadata.get("effective_thermal_multiplier")
+    stored_eff_rounded = round(float(stored_eff), 4) if stored_eff is not None else None
+    if stored_eff_rounded != eff_mult:
+        errors.append(
+            f"effective_thermal_multiplier mismatch: stored {stored_eff_rounded}, recomputed {eff_mult}"
+        )
+    if sheet.thermal_grade != grade:
+        errors.append(f"thermal_grade mismatch: stored {sheet.thermal_grade}, recomputed {grade}")
+    if sheet.polyscore != polyscore:
+        errors.append(f"polyscore mismatch: stored {sheet.polyscore}, recomputed {polyscore}")
+
+    return len(errors) == 0, errors
+
+
+def run_integrity_badge(sheet: DynoRunSheet) -> str:
+    """Tamper-evident seal badge for reports (12-char digest prefix)."""
+    seal = (sheet.run_integrity_sha256 or "").strip()
+    if not seal:
+        return "⚠️ UNVERIFIED"
+    ok, _ = verify_sheet_integrity(sheet)
+    short = seal[:12]
+    if ok:
+        return f"🛡️ SEAL [{short}]"
+    return "⚠️ UNVERIFIED / TAMPERED"
+
+
+def scoring_version_compare_banner(sheet_a: DynoRunSheet, sheet_b: DynoRunSheet) -> str:
+    va = sheet_scoring_version(sheet_a)
+    vb = sheet_scoring_version(sheet_b)
+    if va == vb:
+        return ""
+    return (
+        f"⚠️ PolyScore version mismatch: Run A is v{va} vs Run B is v{vb}. "
+        "Head-to-head PolyScore deltas are not directly comparable."
+    )
+
+
+def polyscore_version_label(sheet: DynoRunSheet) -> str:
+    return f"PolyScore v{sheet_scoring_version(sheet)}"
 
 
 def workload_verification_badge(sheet: DynoRunSheet) -> str:
@@ -844,11 +1068,16 @@ def export_markdown_report(
         row_b = _sheet_summary_row(label_b, compare_sheet)
         curve_a = _ascii_token_curve([t.input_tokens for t in sheet.turns])
         curve_b = _ascii_token_curve([t.input_tokens for t in compare_sheet.turns])
-        sections.extend(
-            [
+        version_note = scoring_version_compare_banner(sheet, compare_sheet)
+        head_sections: list[str] = [
                 "",
                 "## Head-to-head comparison",
                 "",
+        ]
+        if version_note:
+            head_sections.extend(["", f"> **{version_note}**", ""])
+        head_sections.extend(
+            [
                 f"| Metric | {label_a} | {label_b} |",
                 "| --- | --- | --- |",
                 f"| Track | `{row_a['track']}` | `{row_b['track']}` |",
@@ -877,6 +1106,7 @@ def export_markdown_report(
                 "```",
             ]
         )
+        sections.extend(head_sections)
 
     sections.extend(["", _cta_footer_markdown(), ""])
     out_path.write_text("\n".join(sections), encoding="utf-8")
@@ -933,9 +1163,11 @@ def render_summary(sheet: DynoRunSheet, console: Console | None = None) -> None:
         else calculate_polyscore(torque, grade, thermal_multiplier_override=thermal_mult)
     )
     verify_badge = workload_verification_badge(sheet)
+    integrity_badge = run_integrity_badge(sheet)
+    ps_label = polyscore_version_label(sheet)
 
     hero = Text()
-    hero.append("🏎️ POLYSCORE: ", style="bold")
+    hero.append(f"🏎️ {ps_label.upper()}: ", style="bold")
     hero.append(f"{score}", style="bold bright_green")
     hero.append(" / 1000", style="bold")
     hero.append("\n")
@@ -945,6 +1177,8 @@ def render_summary(sheet: DynoRunSheet, console: Console | None = None) -> None:
     )
     hero.append("\n")
     hero.append(verify_badge, style="cyan")
+    hero.append("\n")
+    hero.append(integrity_badge, style="bold yellow" if "TAMPERED" in integrity_badge else "green")
     polyscore_hero = Panel(hero, border_style="bright_green", padding=(1, 2))
 
     track = str(sheet.metadata.get("track", "sql"))
@@ -1214,6 +1448,8 @@ def export_html_dyno_chart(
         else calculate_polyscore(torque, grade, thermal_multiplier_override=thermal_mult)
     )
     verify_badge = workload_verification_badge(sheet)
+    integrity_badge = run_integrity_badge(sheet)
+    ps_version = polyscore_version_label(sheet)
     track = str(sheet.metadata.get("track", "sql"))
     pt_stats = sheet.metadata.get("payload_transform")
     pt_kpi = (
@@ -1233,6 +1469,8 @@ def export_html_dyno_chart(
     esc_provider = escape(str(sheet.provider))
     esc_model = escape(str(sheet.model))
     esc_verify_badge = escape(verify_badge)
+    esc_integrity_badge = escape(integrity_badge)
+    esc_ps_version = escape(ps_version)
     esc_hero_subtext = escape(hero_subtext)
     esc_load_stage = escape(str(load_stage))
     esc_invariant_mode = escape(invariant_mode)
@@ -1370,10 +1608,11 @@ def export_html_dyno_chart(
     <p class="sub">Run {sheet.started_at} → {sheet.finished_at or "in progress"} · profile {sheet.metadata.get("profile", "n/a")}</p>
     <div class="kpis">
       <div class="kpi hero">
-        <label>PolyScore</label>
+        <label>{esc_ps_version}</label>
         <span class="polyscore-value">{score}</span>
         <div class="poly-sub">{esc_hero_subtext}</div>
         <span class="verify">{esc_verify_badge}</span>
+        <span class="verify">{esc_integrity_badge}</span>
       </div>
       <div class="kpi"><label>Load Stage</label><strong>{esc_load_stage}</strong></div>
       <div class="kpi"><label>Invariant Mode</label><strong>{esc_invariant_mode}</strong></div>
@@ -1752,6 +1991,9 @@ def _extract_sheet_chart_metrics(sheet: DynoRunSheet) -> dict[str, Any]:
         else calculate_polyscore(torque, grade, thermal_multiplier_override=thermal_mult)
     )
     verify_badge = workload_verification_badge(sheet)
+    integrity_badge = run_integrity_badge(sheet)
+    ps_version = polyscore_version_label(sheet)
+    peak_input = max((t.input_tokens for t in turns), default=0)
     pt_stats = sheet.metadata.get("payload_transform")
     pt_summary = (
         f"{pt_stats.get('reduction_pct', 0.0):.1f}% saved "
@@ -1808,6 +2050,9 @@ def _extract_sheet_chart_metrics(sheet: DynoRunSheet) -> dict[str, Any]:
         "thermal_mult": thermal_mult,
         "score": score,
         "verify_badge": verify_badge,
+        "integrity_badge": integrity_badge,
+        "ps_version": ps_version,
+        "peak_input": peak_input,
         "workload_hash": sheet.workload_verification_hash or "",
         "pt_stats": pt_stats if isinstance(pt_stats, dict) else None,
         "pt_summary": pt_summary,
@@ -2070,15 +2315,46 @@ def export_html_compare_chart(
         higher_is_better=True,
     )
     hash_warn_html = ""
+    warn_bits: list[str] = []
+    version_banner = scoring_version_compare_banner(sheet_a, sheet_b)
+    if version_banner:
+        warn_bits.append(version_banner)
     if (
         m_a["workload_hash"]
         and m_b["workload_hash"]
         and m_a["workload_hash"] != m_b["workload_hash"]
     ):
-        hash_warn_html = (
-            '<div class="hash-warn">⚠️ Workload hashes differ between Run A and Run B — '
-            "interpret head-to-head deltas with caution.</div>"
+        warn_bits.append(
+            "⚠️ Workload hashes differ between Run A and Run B — "
+            "interpret head-to-head deltas with caution."
         )
+    if warn_bits:
+        hash_warn_html = '<div class="hash-warn">' + "<br/>".join(
+            escape(line) for line in warn_bits
+        ) + "</div>"
+
+    peak_a = m_a["peak_input"]
+    peak_b = m_b["peak_input"]
+    peak_ctx_delta_pct = (
+        ((peak_b - peak_a) / peak_a) * 100.0 if peak_a > 0 else 0.0
+    )
+    total_tok_pct = (
+        ((m_b["total_tokens"] - m_a["total_tokens"]) / m_a["total_tokens"]) * 100.0
+        if m_a["total_tokens"] > 0
+        else 0.0
+    )
+    cost_pct = (
+        ((m_b["final_cost"] - m_a["final_cost"]) / m_a["final_cost"]) * 100.0
+        if m_a["final_cost"] > 0
+        else 0.0
+    )
+    hero_resource_html = (
+        f'<div class="hero-resource-metrics">'
+        f"Total tokens {_fmt_pct_delta(m_a['total_tokens'], m_b['total_tokens']).strip() or '(0.0%)'} · "
+        f"Peak context {_fmt_pct_delta(peak_a, peak_b).strip() or '(0.0%)'} · "
+        f"Cost {_fmt_pct_delta(m_a['final_cost'], m_b['final_cost']).strip() or '(0.0%)'}"
+        f"</div>"
+    )
 
     # Helper for turn-based deltas (later drop/drift or staying intact is better)
     def _turn_delta_html(turn_a: int | None, turn_b: int | None) -> str:
@@ -2429,6 +2705,10 @@ def export_html_compare_chart(
     esc_sub_b = escape(m_b["hero_subtext"])
     esc_badge_a = escape(m_a["verify_badge"])
     esc_badge_b = escape(m_b["verify_badge"])
+    esc_seal_a = escape(m_a["integrity_badge"])
+    esc_seal_b = escape(m_b["integrity_badge"])
+    esc_ps_a = escape(m_a["ps_version"])
+    esc_ps_b = escape(m_b["ps_version"])
     esc_run_meta_a = escape(f"{sheet_a.started_at} → {sheet_a.finished_at or 'in progress'}")
     esc_run_meta_b = escape(f"{sheet_b.started_at} → {sheet_b.finished_at or 'in progress'}")
 
@@ -2718,23 +2998,26 @@ def export_html_compare_chart(
     </p>
     <div class="kpis">
       <div class="kpi hero">
-        <label>PolyScore Head-to-Head</label>
+        <label>{esc_ps_a} vs {esc_ps_b} — Head-to-Head</label>
         <div class="hero-grid">
           <div class="hero-side side-a">
             <div class="hero-label a">A: {esc_label_a}</div>
             <span class="polyscore-value a">{m_a['score']} <span class="polyscore-denom">/ 1000</span></span>
             <div class="poly-sub">{esc_sub_a}</div>
             <span class="verify">{esc_badge_a}</span>
+            <span class="verify">{esc_seal_a}</span>
           </div>
           <div class="hero-center">
             <div class="hero-vs">B vs A Delta</div>
             {hero_delta_html}
+            {hero_resource_html}
           </div>
           <div class="hero-side side-b">
             <div class="hero-label b">B: {esc_label_b}</div>
             <span class="polyscore-value b">{m_b['score']} <span class="polyscore-denom">/ 1000</span></span>
             <div class="poly-sub">{esc_sub_b}</div>
             <span class="verify">{esc_badge_b}</span>
+            <span class="verify">{esc_seal_b}</span>
           </div>
         </div>
         {hash_warn_html}

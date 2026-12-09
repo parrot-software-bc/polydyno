@@ -7,10 +7,29 @@ from pathlib import Path
 
 import pytest
 
-from dyno_test import _normalize_cli_argv, _parse_args, main
-from providers import SimulatedRunner, TurnCompletion
+from dyno_test import _normalize_cli_argv, _parse_args, _resolve_live_base_urls, main
+import argparse
+from providers import LLMRunner, SimulatedRunner, TurnCompletion
+from telemetry import load_dyno_sheet, verify_sheet_integrity
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_anthropic_base_url_falls_back_to_cli_base_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    args = argparse.Namespace(
+        provider="anthropic",
+        base_url="http://127.0.0.1:8000",
+        anthropic_base_url=None,
+    )
+    base_url, anthropic_base_url = _resolve_live_base_urls(args)
+    assert anthropic_base_url == "http://127.0.0.1:8000"
+    runner = LLMRunner(
+        provider="anthropic",
+        base_url=base_url,
+        anthropic_base_url=anthropic_base_url,
+    )
+    assert runner.anthropic_base_url == "http://127.0.0.1:8000"
 
 
 def test_version_flag(capsys: pytest.CaptureFixture[str]) -> None:
@@ -18,7 +37,7 @@ def test_version_flag(capsys: pytest.CaptureFixture[str]) -> None:
         _parse_args(["--version"])
     assert exc.value.code == 0
     out = capsys.readouterr().out
-    assert "0.3.2" in out
+    assert "0.4.0" in out
 
 
 def test_normalize_cli_argv_preserves_tag_polydyno() -> None:
@@ -91,6 +110,7 @@ def test_repair_loop_api_error_is_handled(monkeypatch: pytest.MonkeyPatch) -> No
         invariant_mode="verify-commit",
         max_retries=1,
         compare=None,
+        verify=None,
     )
     if not args.schema.is_file():
         pytest.skip("bundled schema.sql not beside tests")
@@ -113,7 +133,7 @@ def _run_dyno_cli(extra: list[str]) -> str:
 
 
 def _extract_polyscore(text: str) -> int:
-    m = re.search(r"POLYSCORE:\s*(\d+)\s*/\s*1000", text, re.IGNORECASE)
+    m = re.search(r"POLYSCORE(?:\s+V[\d.]+)?:\s*(\d+)\s*/\s*1000", text, re.IGNORECASE)
     assert m, text[-1500:]
     return int(m.group(1))
 
@@ -122,19 +142,30 @@ def _assert_hash_prefix(text: str, prefix: str) -> None:
     assert prefix in text, f"expected workload hash prefix {prefix}"
 
 
+def _extract_latest_sheet_path(text: str) -> Path:
+    m = re.search(r"Dyno sheet exported to\s+(\S+\.json)", text, re.IGNORECASE)
+    if m is None:
+        m = re.search(r"(?:results[\\/])?(dyno_sheet_[^\s]+\.json)", text)
+    assert m is not None, text[-1500:]
+    rel = m.group(1).replace("\\", "/")
+    if rel.startswith("results/"):
+        return ROOT / rel
+    return ROOT / "results" / Path(rel).name
+
+
 @pytest.mark.parametrize(
     "argv,score,hash_prefix",
     [
         (["--mode", "sim"], 245, "aa13421a3cdf"),
         (
             ["--mode", "sim", "--invariant-mode", "verify-commit", "--max-retries", "3"],
-            179,
+            160,
             "aa13421a3cdf",
         ),
-        (["--track", "mcp", "--mode", "sim"], 145, "27f168c0468f"),
+        (["--track", "mcp", "--mode", "sim"], 154, "27f168c0468f"),
         (
             ["--track", "mcp", "--mode", "sim", "--invariant-mode", "verify-commit", "--max-retries", "3"],
-            14,
+            6,
             "27f168c0468f",
         ),
     ],
@@ -143,3 +174,8 @@ def test_canonical_sim_regression_anchors(argv: list[str], score: int, hash_pref
     out = _run_dyno_cli(argv)
     assert _extract_polyscore(out) == score
     _assert_hash_prefix(out, hash_prefix)
+    sheet = load_dyno_sheet(_extract_latest_sheet_path(out))
+    ok, errors = verify_sheet_integrity(sheet)
+    assert ok is True, errors
+    assert errors == []
+    assert sheet.scoring_version == "2.0"

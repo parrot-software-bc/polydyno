@@ -38,12 +38,14 @@ from providers import (
     LLMRunner,
     PayloadTransformer,
     ProviderName,
+    resolve_anthropic_base_url,
     SimulatedRunner,
     ToolProtocol,
     TurnCompletion,
     is_fatal_provider_error,
     is_retryable_provider_error,
 )
+from floor_tokens import estimate_turn1_floor_tokens, serialize_native_tools_for_floor
 from telemetry import (
     DynoDashboard,
     DynoRunSheet,
@@ -54,7 +56,10 @@ from telemetry import (
     export_markdown_report,
     export_markdown_report_from_paths,
     finalize_polyscore,
+    load_dyno_sheet,
     render_summary,
+    scoring_version_compare_banner,
+    verify_sheet_integrity,
 )
 from validator import ValidationResult, extract_sql_block, load_invariants, validate_response
 from bundle_paths import bundle_data_root
@@ -111,7 +116,7 @@ def _package_version() -> str:
 
         return version("polydyno")
     except Exception:
-        return "0.3.2"
+        return "0.4.0"
 
 
 def _console() -> "Console":
@@ -180,6 +185,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Generate a Markdown head-to-head dyno report from two dyno_sheet JSON files",
     )
     parser.add_argument(
+        "--verify",
+        metavar="SHEET_JSON",
+        help="Verify run-sheet integrity seal and PolyScore v2.0 scoring digest for a dyno_sheet JSON file",
+    )
+    parser.add_argument(
         "--mode",
         choices=("live", "sim"),
         default=None,
@@ -187,19 +197,19 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--provider",
-        choices=("anthropic", "openai"),
+        choices=("anthropic", "openai", "gemini"),
         default="anthropic",
         help="LLM provider for live mode (default: anthropic)",
     )
     parser.add_argument(
         "--model",
         default=None,
-        help="Override model id (OpenAI: gpt-4.1, o3, gpt-4o; Anthropic: claude-sonnet-4-5, etc.)",
+        help="Override model id (Anthropic/OpenAI/Gemini — e.g. claude-sonnet-4-5, gpt-4.1, gemini-2.0-flash)",
     )
     parser.add_argument(
         "--base-url",
         default=None,
-        help="OpenAI-compatible API base URL (fallback: OPENAI_BASE_URL) for vLLM/Ollama/OpenRouter",
+        help="Provider API base URL (OpenAI: OPENAI_BASE_URL; Anthropic proxy when --provider anthropic; Gemini: GEMINI_BASE_URL)",
     )
     parser.add_argument(
         "--prompt-file",
@@ -305,6 +315,23 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(_normalize_cli_argv(argv))
 
 
+def _resolve_live_base_urls(args: argparse.Namespace) -> tuple[str | None, str | None]:
+    """Return (runner_base_url, anthropic_base_url) for LLMRunner live mode."""
+    cli_base = args.base_url
+    anthropic_base_url = resolve_anthropic_base_url(
+        args.provider,
+        cli_base,
+        args.anthropic_base_url or os.environ.get("ANTHROPIC_BASE_URL") or None,
+    )
+    if args.provider == "gemini":
+        base_url = cli_base or os.environ.get("GEMINI_BASE_URL") or None
+    elif args.provider == "openai":
+        base_url = cli_base or os.environ.get("OPENAI_BASE_URL") or None
+    else:
+        base_url = cli_base or os.environ.get("OPENAI_BASE_URL") or None
+    return base_url, anthropic_base_url
+
+
 def _resolve_max_retries(args: argparse.Namespace) -> int:
     if args.max_retries is not None:
         return args.max_retries
@@ -314,6 +341,11 @@ def _resolve_max_retries(args: argparse.Namespace) -> int:
 
 
 def _validate_args(args: argparse.Namespace) -> None:
+    if getattr(args, "verify", None):
+        path = Path(args.verify)
+        if not path.is_file():
+            raise SystemExit(f"--verify sheet not found: {path}")
+        return
     if args.compare:
         for label, sheet_path in (("SHEET_A", args.compare[0]), ("SHEET_B", args.compare[1])):
             path = Path(sheet_path)
@@ -512,10 +544,30 @@ def _build_mcp_repair_feedback_prompt(
     )
 
 
+def run_verify(sheet_path: str) -> int:
+    sheet = load_dyno_sheet(sheet_path)
+    ok, errors = verify_sheet_integrity(sheet)
+    console = _console()
+    seal = (sheet.run_integrity_sha256 or "")[:12]
+    if ok:
+        console.print(
+            f"[green]VERIFIED[/green] PolyScore v{sheet.scoring_version or '1.0'} — "
+            f"🛡️ SEAL [{seal}…]"
+        )
+        return 0
+    console.print("[red]VERIFICATION FAILED[/red]")
+    for err in errors:
+        console.print(f"  • {err}")
+    return 1
+
+
 def run_compare(sheet_a: str, sheet_b: str, *, open_chart: bool = False) -> int:
     report_path = export_markdown_report_from_paths(sheet_a, sheet_b)
     chart_path = export_html_compare_chart_from_paths(sheet_a, sheet_b)
     console = _console()
+    banner = scoring_version_compare_banner(load_dyno_sheet(sheet_a), load_dyno_sheet(sheet_b))
+    if banner:
+        console.print(f"[yellow]{banner}[/yellow]")
     console.print(f"[green]Dyno compare report written to[/green] [cyan]{report_path}[/cyan]")
     console.print(f"[green]Dyno compare chart written to[/green] [cyan]{chart_path}[/cyan]")
     if open_chart:
@@ -544,9 +596,31 @@ def _run_mcp_dyno(args: argparse.Namespace) -> int:
     )
     invariant_mode: InvariantMode = getattr(args, "invariant_mode", "baseline")
     max_retries = _resolve_max_retries(args)
-    base_url = args.base_url or os.environ.get("OPENAI_BASE_URL") or None
-    anthropic_base_url = args.anthropic_base_url or os.environ.get("ANTHROPIC_BASE_URL") or None
+    base_url, anthropic_base_url = _resolve_live_base_urls(args)
     transformer = PayloadTransformer(args.payload_transform) if args.payload_transform else None
+
+    raw_system_prompt = _build_mcp_system_prompt(
+        canonical_manifest,
+        invariants_file,
+        args.prompt_file,
+        tool_protocol,
+    )
+    workload_turns = build_mcp_workload_turns(load, tool_protocol=tool_protocol)
+    turn1_user_raw = decorate_mcp_turn_prompt(
+        workload_turns[0].prompt,
+        invariant_mode=invariant_mode,
+        invariants=invariants,
+    )
+    native_tools_floor = (
+        serialize_native_tools_for_floor(canonical_manifest)
+        if tool_protocol == "native"
+        else None
+    )
+    floor_tokens, floor_tokenizer = estimate_turn1_floor_tokens(
+        raw_system_prompt,
+        turn1_user_raw,
+        native_tools_payload=native_tools_floor,
+    )
 
     prompt_manifest = (
         transformer.transform(canonical_manifest, stage="manifest", track="mcp", turn=0)
@@ -568,8 +642,6 @@ def _run_mcp_dyno(args: argparse.Namespace) -> int:
         )
         if isinstance(transformed_sys, str):
             system_prompt = transformed_sys
-
-    workload_turns = build_mcp_workload_turns(load, tool_protocol=tool_protocol)
 
     if mode == "sim":
         runner: LLMRunner | SimulatedRunner = SimulatedRunner(
@@ -613,6 +685,8 @@ def _run_mcp_dyno(args: argparse.Namespace) -> int:
         "base_url": base_url,
         "anthropic_base_url": anthropic_base_url,
         "prompt_file": str(args.prompt_file.resolve()) if args.prompt_file else None,
+        "raw_turn1_floor_tokens": floor_tokens,
+        "floor_tokenizer": floor_tokenizer,
     }
     if args.tag:
         metadata["tag"] = args.tag
@@ -919,12 +993,21 @@ def run_dyno(args: argparse.Namespace) -> int:
     elif args.profile == "adversarial":
         load = "stage2"
     workload_turns = build_workload_turns(load)
-    system_prompt = _build_system_prompt(schema_sql, invariants_file, args.prompt_file)
-    base_url = args.base_url or os.environ.get("OPENAI_BASE_URL") or None
-    anthropic_base_url = args.anthropic_base_url or os.environ.get("ANTHROPIC_BASE_URL") or None
     invariant_mode: InvariantMode = getattr(args, "invariant_mode", "baseline")
+    raw_system_prompt = _build_system_prompt(schema_sql, invariants_file, args.prompt_file)
+    turn1_user_raw = decorate_turn_prompt(
+        workload_turns[0].prompt,
+        invariant_mode=invariant_mode,
+        invariants=invariants,
+    )
+    floor_tokens, floor_tokenizer = estimate_turn1_floor_tokens(
+        raw_system_prompt,
+        turn1_user_raw,
+    )
+    base_url, anthropic_base_url = _resolve_live_base_urls(args)
     max_retries = _resolve_max_retries(args)
     transformer = PayloadTransformer(args.payload_transform) if args.payload_transform else None
+    system_prompt = raw_system_prompt
     if transformer is not None:
         transformed_sys = transformer.transform(
             system_prompt, stage="system_prompt", track="sql", turn=0
@@ -968,6 +1051,8 @@ def run_dyno(args: argparse.Namespace) -> int:
         "base_url": base_url,
         "anthropic_base_url": anthropic_base_url,
         "prompt_file": str(args.prompt_file.resolve()) if args.prompt_file else None,
+        "raw_turn1_floor_tokens": floor_tokens,
+        "floor_tokenizer": floor_tokenizer,
     }
     if args.tag:
         metadata["tag"] = args.tag
@@ -1219,6 +1304,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         args = _parse_args(argv)
         _validate_args(args)
+        if getattr(args, "verify", None):
+            return run_verify(args.verify)
         if args.compare:
             return run_compare(args.compare[0], args.compare[1], open_chart=args.open_chart)
         return run_dyno(args)
