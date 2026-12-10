@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "polydyno"
-version = "0.4.0"
+version = "0.5.0"
 description = "Polydyno — 50-turn SQL schema drift and Cylinder 4 MCP tool-call benchmarks (PolyScore, Eddy-Current load, tamper-evident workloads)."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -50,6 +50,7 @@ py-modules = [
     "dyno_test",
     "floor_tokens",
     "mcp_validator",
+    "mcp_schema_churn",
     "mcp_workload",
     "polydyno",
     "providers",
@@ -67,4 +68,5 @@ testpaths = ["tests"]
     "invariants.yaml",
     "mcp_manifest.json",
     "mcp_invariants.yaml",
+    "mcp_schema_churn.yaml",
 ]

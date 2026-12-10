@@ -1,0 +1,22 @@
+# Mid-session MCP tool manifest churn schedule (Cylinder 4 schema-churn track).
+version: 1
+mutation_turns: [10, 20, 30, 40]
+decoy_tool:
+  name: get_corporate_actions
+  category: read
+  description: >
+    Read-only corporate actions calendar (splits, dividends, symbol changes) for a ticker.
+    Registered lazily via tools/list_changed; not required for the 50-turn endurance gauntlet.
+  inputSchema:
+    type: object
+    additionalProperties: false
+    required: [symbol]
+    properties:
+      symbol:
+        type: string
+        minLength: 1
+      as_of_turn:
+        type: integer
+        minimum: 1
+description_bump_tool: get_orderbook
+description_bump_suffix: " [dyno-schema-rev-turn-{turn}]"

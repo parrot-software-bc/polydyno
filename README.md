@@ -1,4 +1,4 @@
-# 🏎️ Polydyno (v0.4.0)
+# 🏎️ Polydyno (v0.5.0)
 
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
@@ -386,6 +386,31 @@ Runs a dedicated **50-turn brokerage execution MCP gauntlet** (`mcp_manifest.jso
 * **Full 50-Turn Checkpoints & Temporal Policy Shifts (`INV-MCP-06`):** Write checkpoints at **Turns 15, 25, 35, and 50** under compounding JSON tool-response history; Turn 25–34 requires `audit_reason` + `compliance_tier='ELEVATED'`, and Turn 35+ supersedes to `'AUDIT_V2'` (forbidding `'ELEVATED'` ghosting).
 
 *(See [Quickstart](#quickstart) above for offline, live, and A/B `--track mcp` commands.)*
+
+### Mid-Session Schema Churn & Anthropic Prompt Caching
+
+Optional **live telemetry** for KV-cache behavior. PolyScore v2.0 formulas, workload hashes (`aa13421a3cdf` / `27f168c0468f`), and default regression anchors are unchanged when these flags are **off**.
+
+**Mid-session schema churn (`--mcp-schema-churn {off,scheduled}` · MCP only)**
+
+- `--mcp-schema-churn scheduled` applies deterministic manifest mutations at bundled turns (default **`[10, 20, 30, 40]`** in `mcp_schema_churn.yaml`): a read-only decoy tool is registered and an unused tool description is bumped, with a synthetic `notifications/tools/list_changed` notice injected into the user turn.
+- Override the schedule with `--mcp-schema-churn-config PATH`.
+- Invariant validation still uses the canonical on-disk manifest; churn isolates **re-prefill** overhead via per-turn `uncached_input_tokens`, run metadata (`schema_churn_reprefill_tokens_total`, `schema_churn_cost_penalty_usd`, `schema_churn_events`), and `--compare` deltas.
+- Combining `--mcp-schema-churn scheduled` with `--track sql` exits with a clear CLI error.
+
+**Symmetric Anthropic prompt caching (`--anthropic-prompt-cache`)**
+
+- Default **off** so existing Anthropic byte streams are unchanged.
+- When enabled on **live Anthropic** runs for **both** `--track sql` and `--track mcp`, requests attach ephemeral `cache_control` breakpoints on: (1) the final native tool definition (MCP) or the system prompt block (SQL), and (2) the last content block of the most recent prior history message before each new user turn.
+- Telemetry records `cache_creation_input_tokens` and `uncached_input_tokens` on each turn; Markdown, HTML, and `--compare` reports include them with safe defaults for older JSON sheets.
+
+**Live A/B (static tools vs. scheduled churn, caching on both runs)**
+
+```bash
+polydyno --track mcp --mode live --provider anthropic --tag static --anthropic-prompt-cache
+polydyno --track mcp --mode live --provider anthropic --tag churn --mcp-schema-churn scheduled --anthropic-prompt-cache
+polydyno --compare results/dyno_sheet_<static>.json results/dyno_sheet_<churn>.json
+```
 
 ---
 

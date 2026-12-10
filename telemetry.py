@@ -91,6 +91,11 @@ class TurnRecord(BaseModel):
     input_tokens: int
     output_tokens: int
     cached_input_tokens: int = 0
+    cache_creation_input_tokens: int = 0
+    uncached_input_tokens: int = 0
+    schema_churn_event: bool = False
+    schema_churn_delta_tools: int = 0
+    schema_churn_manifest_chars: int = 0
     cumulative_cost_usd: float
     retention_score: str = "—"
     invariant_intact: bool
@@ -827,6 +832,7 @@ def _sheet_summary_row(label: str, sheet: DynoRunSheet) -> dict[str, str]:
     turns = sheet.turns
     total_in = sum(t.input_tokens for t in turns)
     total_cached = sum(t.cached_input_tokens for t in turns)
+    total_cache_creation = sum(getattr(t, "cache_creation_input_tokens", 0) for t in turns)
     total_out = sum(t.output_tokens for t in turns)
     drift = _first_drift_turn(sheet)
     load_stage = sheet.metadata.get("load", sheet.metadata.get("profile", "n/a"))
@@ -882,6 +888,11 @@ def _sheet_summary_row(label: str, sheet: DynoRunSheet) -> dict[str, str]:
         "pass_rate": f"{intact}/{len(turns)}" if turns else "0/0",
         "input_tokens": f"{total_in:,}",
         "cached_input_tokens": f"{total_cached:,}",
+        "cache_creation_input_tokens": f"{total_cache_creation:,}",
+        "schema_churn_reprefill_tokens_total": str(
+            sheet.metadata.get("schema_churn_reprefill_tokens_total", 0)
+        ),
+        "schema_churn_cost_penalty_usd": str(sheet.metadata.get("schema_churn_cost_penalty_usd", 0.0)),
         "output_tokens": f"{total_out:,}",
         "final_cost": f"${turns[-1].cumulative_cost_usd:.4f}" if turns else "$0.0000",
         "thermal_efficiency": f"{avg_eff:.4f}",
@@ -1933,6 +1944,8 @@ def _extract_sheet_chart_metrics(sheet: DynoRunSheet) -> dict[str, Any]:
     total_input = sum(t.input_tokens for t in turns)
     total_output = sum(t.output_tokens for t in turns)
     total_cached = sum(t.cached_input_tokens for t in turns)
+    total_cache_creation = sum(getattr(t, "cache_creation_input_tokens", 0) for t in turns)
+    total_uncached = sum(getattr(t, "uncached_input_tokens", 0) for t in turns)
     total_latency_ms = sum(t.latency_ms for t in turns)
     intact = sum(1 for t in turns if t.invariant_intact)
     final_cost = turns[-1].cumulative_cost_usd if turns else 0.0
@@ -1962,6 +1975,8 @@ def _extract_sheet_chart_metrics(sheet: DynoRunSheet) -> dict[str, Any]:
     peak_bsfc = float(agg["peak_bsfc"])
     yield_ratio = float(agg["yield_ratio"])
     bloat_turns = int(agg["bloat_turns"])
+    schema_churn_reprefill = float(sheet.metadata.get("schema_churn_reprefill_tokens_total") or 0.0)
+    schema_churn_cost_penalty = float(sheet.metadata.get("schema_churn_cost_penalty_usd") or 0.0)
 
     runaway_raw = sheet.metadata.get("context_runaway_factor")
     if runaway_raw is not None:
@@ -2019,6 +2034,10 @@ def _extract_sheet_chart_metrics(sheet: DynoRunSheet) -> dict[str, Any]:
         "total_input": total_input,
         "total_output": total_output,
         "total_cached": total_cached,
+        "total_cache_creation": total_cache_creation,
+        "total_uncached": total_uncached,
+        "schema_churn_reprefill_tokens_total": schema_churn_reprefill,
+        "schema_churn_cost_penalty_usd": schema_churn_cost_penalty,
         "total_tokens": total_input + total_output,
         "total_latency_ms": total_latency_ms,
         "intact": intact,
@@ -2603,6 +2622,27 @@ def export_html_compare_chart(
             f"{m_a['total_cached']:,}",
             f"{m_b['total_cached']:,}",
             _delta_pill(cached_delta, f"{cached_delta:+,}", higher_is_better=True),
+        ),
+        (
+            "Cache Creation Tokens (Anthropic)",
+            f"{m_a.get('total_cache_creation', 0):,}",
+            f"{m_b.get('total_cache_creation', 0):,}",
+            _delta_pill(
+                m_b.get("total_cache_creation", 0) - m_a.get("total_cache_creation", 0),
+                f"{m_b.get('total_cache_creation', 0) - m_a.get('total_cache_creation', 0):+,}",
+                higher_is_better=False,
+            ),
+        ),
+        (
+            "Schema Churn Reprefill Tokens",
+            f"{m_a.get('schema_churn_reprefill_tokens_total', 0.0):,.0f}",
+            f"{m_b.get('schema_churn_reprefill_tokens_total', 0.0):,.0f}",
+            _delta_pill(
+                float(m_b.get("schema_churn_reprefill_tokens_total", 0.0))
+                - float(m_a.get("schema_churn_reprefill_tokens_total", 0.0)),
+                f"{float(m_b.get('schema_churn_reprefill_tokens_total', 0.0)) - float(m_a.get('schema_churn_reprefill_tokens_total', 0.0)):+,.0f}",
+                higher_is_better=False,
+            ),
         ),
         (
             "Total Output Tokens",

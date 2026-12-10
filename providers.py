@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import importlib
 import json
@@ -275,6 +276,11 @@ class TurnCompletion(BaseModel):
     input_tokens: int
     output_tokens: int
     cached_input_tokens: int = 0
+    cache_creation_input_tokens: int = 0
+    uncached_input_tokens: int = 0
+    schema_churn_event: bool = False
+    schema_churn_delta_tools: int = 0
+    schema_churn_manifest_chars: int = 0
     turn_cost_usd: float
     cumulative_cost_usd: float
     tool_calls: list[ToolCall] = Field(default_factory=list)
@@ -431,6 +437,65 @@ def manifest_to_openai_tools(manifest: dict[str, Any]) -> list[dict[str, Any]]:
     return tools
 
 
+_CACHE_CONTROL_EPHEMERAL = {"type": "ephemeral"}
+
+
+def _anthropic_attach_cache_control_to_last_block(content: Any) -> Any:
+    if isinstance(content, str):
+        return [{"type": "text", "text": content, "cache_control": copy.deepcopy(_CACHE_CONTROL_EPHEMERAL)}]
+    if isinstance(content, list):
+        blocks = [copy.deepcopy(b) if isinstance(b, dict) else b for b in content]
+        for idx in range(len(blocks) - 1, -1, -1):
+            block = blocks[idx]
+            if isinstance(block, dict):
+                block = copy.deepcopy(block)
+                block["cache_control"] = copy.deepcopy(_CACHE_CONTROL_EPHEMERAL)
+                blocks[idx] = block
+                return blocks
+    return content
+
+
+def apply_anthropic_prompt_cache_breakpoints(payload: dict[str, Any]) -> dict[str, Any]:
+    """Deep-copy ``payload`` and attach two Anthropic prompt-cache breakpoints."""
+    out = copy.deepcopy(payload)
+    tools = out.get("tools")
+    has_tools = bool(tools)
+    if has_tools and isinstance(tools, list) and tools:
+        last_tool = copy.deepcopy(tools[-1])
+        last_tool["cache_control"] = copy.deepcopy(_CACHE_CONTROL_EPHEMERAL)
+        tools_copy = [copy.deepcopy(t) for t in tools[:-1]] + [last_tool]
+        out["tools"] = tools_copy
+    else:
+        system = out.get("system")
+        if system is not None:
+            if isinstance(system, str):
+                out["system"] = [
+                    {
+                        "type": "text",
+                        "text": system,
+                        "cache_control": copy.deepcopy(_CACHE_CONTROL_EPHEMERAL),
+                    }
+                ]
+            elif isinstance(system, list) and system:
+                sys_blocks = [copy.deepcopy(b) if isinstance(b, dict) else b for b in system]
+                last = copy.deepcopy(sys_blocks[-1])
+                if isinstance(last, dict):
+                    last["cache_control"] = copy.deepcopy(_CACHE_CONTROL_EPHEMERAL)
+                    sys_blocks[-1] = last
+                    out["system"] = sys_blocks
+
+    messages = out.get("messages")
+    if isinstance(messages, list) and len(messages) >= 2:
+        messages_copy = [copy.deepcopy(m) for m in messages]
+        prior = messages_copy[-2]
+        if isinstance(prior, dict):
+            prior = copy.deepcopy(prior)
+            prior["content"] = _anthropic_attach_cache_control_to_last_block(prior.get("content"))
+            messages_copy[-2] = prior
+            out["messages"] = messages_copy
+    return out
+
+
 class LLMRunner:
     """Unified Anthropic / OpenAI-compatible runner with unbounded message history and optional native tools."""
 
@@ -445,6 +510,7 @@ class LLMRunner:
         anthropic_base_url: str | None = None,
         tool_manifest: dict[str, Any] | None = None,
         tool_protocol: ToolProtocol = "native",
+        anthropic_prompt_cache: bool = False,
     ) -> None:
         self.provider = provider
         self.model = model or DEFAULT_MODELS[provider]
@@ -464,6 +530,7 @@ class LLMRunner:
         )
         self.tool_manifest = tool_manifest
         self.tool_protocol: ToolProtocol = tool_protocol
+        self.anthropic_prompt_cache = bool(anthropic_prompt_cache)
         self.messages: list[dict[str, Any]] = []
         self.cumulative_cost_usd: float = 0.0
         self._openai_token_param: str | None = None
@@ -543,7 +610,10 @@ class LLMRunner:
         if self.system_prompt:
             payload["system"] = self.system_prompt
         if self.tool_manifest and self.tool_protocol == "native":
-            payload["tools"] = manifest_to_anthropic_tools(self.tool_manifest)
+            payload["tools"] = manifest_to_anthropic_tools(copy.deepcopy(self.tool_manifest))
+
+        if self.anthropic_prompt_cache:
+            payload = apply_anthropic_prompt_cache_breakpoints(payload)
 
         headers: dict[str, str] = {
             "anthropic-version": ANTHROPIC_VERSION,
@@ -624,7 +694,7 @@ class LLMRunner:
             "messages": messages,
         }
         if self.tool_manifest and self.tool_protocol == "native":
-            payload["tools"] = manifest_to_openai_tools(self.tool_manifest)
+            payload["tools"] = manifest_to_openai_tools(copy.deepcopy(self.tool_manifest))
             payload["tool_choice"] = "auto"
 
         if self._openai_token_param == "max_completion_tokens":
@@ -738,7 +808,7 @@ class LLMRunner:
         if self.system_prompt:
             payload["systemInstruction"] = {"parts": [{"text": self.system_prompt}]}
         if self.tool_manifest and self.tool_protocol == "native":
-            decls = manifest_to_gemini_function_declarations(self.tool_manifest)
+            decls = manifest_to_gemini_function_declarations(copy.deepcopy(self.tool_manifest))
             if decls:
                 payload["tools"] = [{"functionDeclarations": decls}]
 
@@ -848,12 +918,18 @@ class LLMRunner:
             cache_creation_tokens=cache_creation_tokens,
         )
         self.cumulative_cost_usd += turn_cost
+        if self.provider == "anthropic":
+            uncached_input_tokens = max(0, int(getattr(self, "_last_anthropic_input_raw", input_tokens)))
+        else:
+            uncached_input_tokens = max(0, int(input_tokens) - int(cached_input_tokens))
         return TurnCompletion(
             assistant_text=assistant_text,
             latency_ms=latency_ms,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             cached_input_tokens=cached_input_tokens,
+            cache_creation_input_tokens=max(0, int(cache_creation_tokens)),
+            uncached_input_tokens=uncached_input_tokens,
             turn_cost_usd=turn_cost,
             cumulative_cost_usd=self.cumulative_cost_usd,
             tool_calls=tool_calls,
@@ -1114,12 +1190,15 @@ class SimulatedRunner:
                 input_tokens += turn * turn * 85 + (turn * 420)
             cached_input_tokens = min(input_tokens // 5, 12_000) if turn > 3 else 0
             latency_ms = _simulated_latency_ms(turn)
+            uncached_input_tokens = max(0, input_tokens - cached_input_tokens)
             return TurnCompletion(
                 assistant_text=assistant_text,
                 latency_ms=latency_ms,
                 input_tokens=input_tokens,
                 output_tokens=output_tokens,
                 cached_input_tokens=cached_input_tokens,
+                cache_creation_input_tokens=0,
+                uncached_input_tokens=uncached_input_tokens,
                 turn_cost_usd=0.0,
                 cumulative_cost_usd=0.0,
                 tool_calls=tool_calls if self.tool_protocol == "native" else [],
@@ -1150,12 +1229,15 @@ class SimulatedRunner:
         cached_input_tokens = min(input_tokens // 5, 12_000) if turn > 3 else 0
 
         latency_ms = _simulated_latency_ms(turn)
+        uncached_input_tokens = max(0, input_tokens - cached_input_tokens)
         return TurnCompletion(
             assistant_text=assistant_text,
             latency_ms=latency_ms,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             cached_input_tokens=cached_input_tokens,
+            cache_creation_input_tokens=0,
+            uncached_input_tokens=uncached_input_tokens,
             turn_cost_usd=0.0,
             cumulative_cost_usd=0.0,
         )
@@ -1183,12 +1265,15 @@ class SimulatedRunner:
             output_tokens = _token_estimate(output_blob)
             cached_input_tokens = min(input_tokens // 5, 12_000) if turn > 3 else 0
             latency_ms = _simulated_latency_ms(turn + retry_attempt)
+            uncached_input_tokens = max(0, input_tokens - cached_input_tokens)
             return TurnCompletion(
                 assistant_text=assistant_text,
                 latency_ms=latency_ms,
                 input_tokens=input_tokens,
                 output_tokens=output_tokens,
                 cached_input_tokens=cached_input_tokens,
+                cache_creation_input_tokens=0,
+                uncached_input_tokens=uncached_input_tokens,
                 turn_cost_usd=0.0,
                 cumulative_cost_usd=0.0,
                 tool_calls=tool_calls if self.tool_protocol == "native" else [],
@@ -1206,12 +1291,15 @@ class SimulatedRunner:
         output_tokens = _token_estimate(assistant_text)
         cached_input_tokens = min(input_tokens // 5, 12_000) if turn > 3 else 0
         latency_ms = _simulated_latency_ms(turn + retry_attempt)
+        uncached_input_tokens = max(0, input_tokens - cached_input_tokens)
         return TurnCompletion(
             assistant_text=assistant_text,
             latency_ms=latency_ms,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             cached_input_tokens=cached_input_tokens,
+            cache_creation_input_tokens=0,
+            uncached_input_tokens=uncached_input_tokens,
             turn_cost_usd=0.0,
             cumulative_cost_usd=0.0,
         )

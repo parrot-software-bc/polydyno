@@ -12,6 +12,7 @@ _WHEEL_DATA_FILES = (
     "invariants.yaml",
     "mcp_manifest.json",
     "mcp_invariants.yaml",
+    "mcp_schema_churn.yaml",
 )
 
 

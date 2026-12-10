@@ -10,6 +10,7 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 import argparse
+import copy
 import json
 import os
 import time
@@ -22,6 +23,13 @@ from dotenv import load_dotenv
 
 from autopsy import build_black_box_autopsy, compute_unified_sql_diff, render_autopsy_console
 from mcp_validator import format_canonical_tool_call, validate_mcp_response
+from mcp_schema_churn import (
+    apply_manifest_churn_patch,
+    compute_schema_churn_penalties,
+    default_schema_churn_config_path,
+    format_tools_list_changed_notice,
+    load_schema_churn_config,
+)
 from mcp_workload import (
     DEFAULT_MCP_INVARIANTS_PATH,
     DEFAULT_MCP_MANIFEST_PATH,
@@ -116,7 +124,7 @@ def _package_version() -> str:
 
         return version("polydyno")
     except Exception:
-        return "0.4.0"
+        return "0.5.0"
 
 
 def _console() -> "Console":
@@ -308,6 +316,25 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Self-repair retry budget per turn on validation failure (default: 0, or 3 when --invariant-mode verify-commit)",
     )
     parser.add_argument(
+        "--mcp-schema-churn",
+        choices=("off", "scheduled"),
+        default="off",
+        help="MCP-only mid-session tool manifest churn track (default: off)",
+    )
+    parser.add_argument(
+        "--mcp-schema-churn-config",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help="YAML schedule for --mcp-schema-churn scheduled (default: bundled mcp_schema_churn.yaml)",
+    )
+    parser.add_argument(
+        "--anthropic-prompt-cache",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Attach Anthropic ephemeral prompt-cache breakpoints on live Anthropic requests (default: off)",
+    )
+    parser.add_argument(
         "--version",
         action="version",
         version=f"%(prog)s {_package_version()}",
@@ -367,6 +394,16 @@ def _validate_args(args: argparse.Namespace) -> None:
             raise SystemExit(f"--manifest not found: {args.manifest}")
     if args.invariants is not None and not args.invariants.is_file():
         raise SystemExit(f"--invariants not found: {args.invariants}")
+    churn_mode = getattr(args, "mcp_schema_churn", "off")
+    if churn_mode == "scheduled" and getattr(args, "track", "sql") != "mcp":
+        raise SystemExit("--mcp-schema-churn scheduled requires --track mcp")
+    if churn_mode == "scheduled":
+        churn_cfg = args.mcp_schema_churn_config or default_schema_churn_config_path()
+        if not Path(churn_cfg).is_file():
+            raise SystemExit(f"--mcp-schema-churn-config not found: {churn_cfg}")
+    churn_cfg_arg = getattr(args, "mcp_schema_churn_config", None)
+    if churn_cfg_arg is not None and not Path(churn_cfg_arg).is_file():
+        raise SystemExit(f"--mcp-schema-churn-config not found: {churn_cfg_arg}")
 
 
 def _run_turn_with_retry(runner: LLMRunner | SimulatedRunner, prompt: str) -> TurnCompletion:
@@ -461,6 +498,35 @@ def _record_api_error_turn(
         invariant_intact=False,
         status="API_ERROR",
         notes=diagnostic,
+    )
+
+
+def _cache_telemetry_from_totals(
+    *,
+    total_cache_creation: int,
+    total_uncached: int,
+    schema_churn_event: bool = False,
+    schema_churn_delta_tools: int = 0,
+    schema_churn_manifest_chars: int = 0,
+) -> dict[str, Any]:
+    return {
+        "cache_creation_input_tokens": max(0, int(total_cache_creation)),
+        "uncached_input_tokens": max(0, int(total_uncached)),
+        "schema_churn_event": bool(schema_churn_event),
+        "schema_churn_delta_tools": max(0, int(schema_churn_delta_tools)),
+        "schema_churn_manifest_chars": max(0, int(schema_churn_manifest_chars)),
+    }
+
+
+def _accumulate_completion_cache(
+    completion: TurnCompletion,
+    *,
+    total_cache_creation: int,
+    total_uncached: int,
+) -> tuple[int, int]:
+    return (
+        total_cache_creation + max(0, int(completion.cache_creation_input_tokens)),
+        total_uncached + max(0, int(completion.uncached_input_tokens)),
     )
 
 
@@ -582,6 +648,13 @@ def _run_mcp_dyno(args: argparse.Namespace) -> int:
     invariants_file = args.invariants or DEFAULT_MCP_INVARIANTS_PATH
     canonical_manifest = load_mcp_manifest(manifest_path)
     invariants = load_invariants(invariants_file)
+    schema_churn_mode = getattr(args, "mcp_schema_churn", "off")
+    churn_config = None
+    schema_churn_events: list[dict[str, Any]] = []
+    if schema_churn_mode == "scheduled":
+        churn_cfg_path = args.mcp_schema_churn_config or default_schema_churn_config_path()
+        churn_config = load_schema_churn_config(churn_cfg_path)
+    anthropic_prompt_cache = bool(getattr(args, "anthropic_prompt_cache", False))
 
     load: LoadStage = args.load
     if args.profile == "standard":
@@ -630,6 +703,8 @@ def _run_mcp_dyno(args: argparse.Namespace) -> int:
     if not isinstance(prompt_manifest, dict):
         prompt_manifest = canonical_manifest
 
+    live_manifest = copy.deepcopy(prompt_manifest)
+
     system_prompt = _build_mcp_system_prompt(
         prompt_manifest,
         invariants_file,
@@ -663,8 +738,9 @@ def _run_mcp_dyno(args: argparse.Namespace) -> int:
             system_prompt=system_prompt,
             base_url=base_url,
             anthropic_base_url=anthropic_base_url,
-            tool_manifest=prompt_manifest,
+            tool_manifest=copy.deepcopy(prompt_manifest),
             tool_protocol=tool_protocol,
+            anthropic_prompt_cache=anthropic_prompt_cache,
         )
         provider_label = provider
         model_label = runner.model
@@ -687,7 +763,14 @@ def _run_mcp_dyno(args: argparse.Namespace) -> int:
         "prompt_file": str(args.prompt_file.resolve()) if args.prompt_file else None,
         "raw_turn1_floor_tokens": floor_tokens,
         "floor_tokenizer": floor_tokenizer,
+        "anthropic_prompt_cache": anthropic_prompt_cache,
+        "schema_churn_mode": schema_churn_mode,
     }
+    if churn_config is not None:
+        metadata["schema_churn_mutation_turns"] = list(churn_config.mutation_turns)
+        metadata["schema_churn_config"] = str(
+            (args.mcp_schema_churn_config or default_schema_churn_config_path()).resolve()
+        )
     if args.tag:
         metadata["tag"] = args.tag
 
@@ -708,11 +791,39 @@ def _run_mcp_dyno(args: argparse.Namespace) -> int:
     try:
         for workload_turn in workload_turns[: args.max_turns]:
             turn_started = time.perf_counter()
+            churn_event = False
+            churn_delta_tools = 0
+            churn_manifest_chars = 0
+            if churn_config is not None:
+                live_manifest, churn_meta = apply_manifest_churn_patch(
+                    live_manifest,
+                    workload_turn.turn,
+                    churn_config,
+                )
+                if churn_meta is not None:
+                    churn_event = True
+                    churn_delta_tools = int(churn_meta.get("delta_tools") or 0)
+                    churn_manifest_chars = int(churn_meta.get("manifest_chars_delta") or 0)
+                    schema_churn_events.append(churn_meta)
+                    if isinstance(runner, LLMRunner):
+                        runner.tool_manifest = copy.deepcopy(live_manifest)
+                    updated_sys = _build_mcp_system_prompt(
+                        copy.deepcopy(live_manifest),
+                        invariants_file,
+                        args.prompt_file,
+                        tool_protocol,
+                    )
+                    runner.system_prompt = updated_sys
             effective_prompt = decorate_mcp_turn_prompt(
                 workload_turn.prompt,
                 invariant_mode=invariant_mode,
                 invariants=invariants,
             )
+            if churn_event and churn_config is not None and schema_churn_events:
+                effective_prompt = (
+                    f"{format_tools_list_changed_notice(workload_turn.turn, schema_churn_events[-1])}\n\n"
+                    f"{effective_prompt}"
+                )
             if transformer is not None:
                 transformed_prompt = transformer.transform(
                     effective_prompt,
@@ -772,6 +883,8 @@ def _run_mcp_dyno(args: argparse.Namespace) -> int:
             total_in_tokens = completion.input_tokens
             total_out_tokens = completion.output_tokens
             total_cached_tokens = completion.cached_input_tokens
+            total_cache_creation = completion.cache_creation_input_tokens
+            total_uncached = completion.uncached_input_tokens
             total_latency_ms = completion.latency_ms
             total_lines_added = validation.lines_added
             total_lines_removed = validation.lines_removed
@@ -814,6 +927,11 @@ def _run_mcp_dyno(args: argparse.Namespace) -> int:
                     total_in_tokens += retry_completion.input_tokens
                     total_out_tokens += retry_completion.output_tokens
                     total_cached_tokens += retry_completion.cached_input_tokens
+                    total_cache_creation, total_uncached = _accumulate_completion_cache(
+                        retry_completion,
+                        total_cache_creation=total_cache_creation,
+                        total_uncached=total_uncached,
+                    )
                     total_latency_ms += retry_completion.latency_ms
                     latest_completion = retry_completion
 
@@ -904,6 +1022,13 @@ def _run_mcp_dyno(args: argparse.Namespace) -> int:
                 input_tokens=total_in_tokens,
                 output_tokens=total_out_tokens,
                 cached_input_tokens=total_cached_tokens,
+                **_cache_telemetry_from_totals(
+                    total_cache_creation=total_cache_creation,
+                    total_uncached=total_uncached,
+                    schema_churn_event=churn_event,
+                    schema_churn_delta_tools=churn_delta_tools,
+                    schema_churn_manifest_chars=churn_manifest_chars,
+                ),
                 cumulative_cost_usd=latest_completion.cumulative_cost_usd,
                 retention_score=validation.retention_score,
                 invariant_intact=validation.passed,
@@ -954,6 +1079,15 @@ def _run_mcp_dyno(args: argparse.Namespace) -> int:
 
     if transformer is not None:
         sheet.metadata["payload_transform"] = transformer.stats()
+
+    if churn_config is not None:
+        sheet.metadata["schema_churn_events"] = schema_churn_events
+        reprefill, cost_penalty = compute_schema_churn_penalties(
+            sheet.turns,
+            churn_config.mutation_turns,
+        )
+        sheet.metadata["schema_churn_reprefill_tokens_total"] = reprefill
+        sheet.metadata["schema_churn_cost_penalty_usd"] = cost_penalty
 
     sheet.finished_at = datetime.now(timezone.utc).isoformat()
     sheet.workload_verification_hash = compute_mcp_workload_verification_hash(
@@ -1033,6 +1167,7 @@ def run_dyno(args: argparse.Namespace) -> int:
             system_prompt=system_prompt,
             base_url=base_url,
             anthropic_base_url=anthropic_base_url,
+            anthropic_prompt_cache=bool(getattr(args, "anthropic_prompt_cache", False)),
         )
         provider_label = provider
         model_label = runner.model
@@ -1053,6 +1188,8 @@ def run_dyno(args: argparse.Namespace) -> int:
         "prompt_file": str(args.prompt_file.resolve()) if args.prompt_file else None,
         "raw_turn1_floor_tokens": floor_tokens,
         "floor_tokenizer": floor_tokenizer,
+        "anthropic_prompt_cache": bool(getattr(args, "anthropic_prompt_cache", False)),
+        "schema_churn_mode": "off",
     }
     if args.tag:
         metadata["tag"] = args.tag
@@ -1130,6 +1267,8 @@ def run_dyno(args: argparse.Namespace) -> int:
             total_in_tokens = completion.input_tokens
             total_out_tokens = completion.output_tokens
             total_cached_tokens = completion.cached_input_tokens
+            total_cache_creation = completion.cache_creation_input_tokens
+            total_uncached = completion.uncached_input_tokens
             total_latency_ms = completion.latency_ms
             total_lines_added = validation.lines_added
             total_lines_removed = validation.lines_removed
@@ -1176,6 +1315,11 @@ def run_dyno(args: argparse.Namespace) -> int:
                     total_in_tokens += retry_completion.input_tokens
                     total_out_tokens += retry_completion.output_tokens
                     total_cached_tokens += retry_completion.cached_input_tokens
+                    total_cache_creation, total_uncached = _accumulate_completion_cache(
+                        retry_completion,
+                        total_cache_creation=total_cache_creation,
+                        total_uncached=total_uncached,
+                    )
                     total_latency_ms += retry_completion.latency_ms
                     latest_completion = retry_completion
                     current_sql = extract_sql_block(retry_completion.assistant_text) or ""
@@ -1236,6 +1380,10 @@ def run_dyno(args: argparse.Namespace) -> int:
                 input_tokens=total_in_tokens,
                 output_tokens=total_out_tokens,
                 cached_input_tokens=total_cached_tokens,
+                **_cache_telemetry_from_totals(
+                    total_cache_creation=total_cache_creation,
+                    total_uncached=total_uncached,
+                ),
                 cumulative_cost_usd=latest_completion.cumulative_cost_usd,
                 retention_score=validation.retention_score,
                 invariant_intact=validation.passed,
