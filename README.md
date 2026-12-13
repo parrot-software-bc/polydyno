@@ -1,4 +1,4 @@
-# 🏎️ Polydyno (v0.6.0)
+# 🏎️ Polydyno (v0.6.1)
 
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
@@ -79,9 +79,9 @@ Each run writes local artifacts under `results/` (gitignored):
 * `dyno_timeslip_<timestamp>.html` — self-contained 1980s drag-strip Time Slip front door (races a comparable prior Ghost Car when one exists in `results/`, and links directly to `dyno_chart_<timestamp>.html`; `--compare` emits `dyno_timeslip_compare_<timestamp>.html`)
 * `dyno_report_<timestamp>.md` — GFM-formatted summary for PRs and issues
 
-With `--open-chart`, Polydyno opens the Time Slip front door by default; pass `--direct` (or `--no-anim`) to open the full `dyno_chart_*.html` / `dyno_compare_*.html` directly, or `--no-timeslip` to skip generating the Time Slip HTML.
+On a normal interactive run (and `--compare` shootouts), Polydyno **automatically opens the Time Slip** in your default browser when the run finishes. CI, pytest, and headless Linux environments stay silent (no browser tab). Use **`--no-open`** to disable auto-open; **`--open-chart`** remains supported for the same behavior. Pass **`--direct`** (or **`--no-anim`**) to open the full `dyno_chart_*.html` / `dyno_compare_*.html` instead, or **`--no-timeslip`** to skip Time Slip export and open the engineering chart.
 
-### Night Drag Strip Time Slip (v0.6.0 default front door)
+### Night Drag Strip Time Slip (v0.6.1 default front door)
 
 After each run, Polydyno exports a **self-contained** pixel drag-strip Time Slip (`dyno_timeslip_*.html`) with no external CDN dependencies. It is a visual summary layer on top of the same telemetry in your JSON sheet — not a separate benchmark.
 
@@ -89,7 +89,7 @@ After each run, Polydyno exports a **self-contained** pixel drag-strip Time Slip
 | :--- | :--- |
 | **Solo run** | One active lane; timing tower, burn bars, and receipt mirror your sheet. |
 | **Ghost challenge** | When a **comparable prior sheet** exists in `results/` (same track, load, invariant mode, tool protocol, schema-churn mode, turn count, and `workload_verification_hash`), Polydyno races your current pull against that **Ghost Car** (PRIOR vs CURRENT). |
-| **A vs B shootout** | `polydyno --compare sheet_a.json sheet_b.json --open-chart` emits `dyno_timeslip_compare_*.html` plus the engineering `dyno_compare_*.html`; lane labels show `model (tag)` or `model (baseline)` when only one run is tagged. |
+| **A vs B shootout** | `polydyno --compare sheet_a.json sheet_b.json` emits `dyno_timeslip_compare_*.html` plus `dyno_compare_*.html` and auto-opens the compare Time Slip (unless `--no-open` or headless); lane labels show `model (tag)` or `model (baseline)` when only one run is tagged. |
 | **Full dyno sheet link** | Every Time Slip includes a one-click relative link to the matching `dyno_chart_*.html` or `dyno_compare_*.html` for charts, autopsy, and metrics. |
 
 **In the browser (Time Slip UI):**
@@ -104,9 +104,11 @@ After each run, Polydyno exports a **self-contained** pixel drag-strip Time Slip
 
 | Flag | Behavior |
 | :--- | :--- |
-| `--open-chart` | Open Time Slip HTML after the run (default when chart export is enabled). |
+| *(default)* | Interactive runs auto-open the Time Slip after export; CI/pytest/headless Linux do not. |
+| `--no-open` | Never open a browser tab (files still export under `results/`). |
+| `--open-chart` | Same as default auto-open (kept for backwards compatibility). |
 | `--direct` / `--no-anim` | Open full Chart.js dyno HTML instead of the Time Slip. |
-| `--no-timeslip` | Skip Time Slip export; open full chart when `--open-chart` is set. |
+| `--no-timeslip` | Skip Time Slip export; when opening, use the engineering chart HTML. |
 | `--compare A.json B.json` | Shootout chart + Time Slip compare front door. |
 | `--mode sim` | Offline deterministic run (no API spend) — full export path including Time Slip. |
 

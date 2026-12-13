@@ -930,7 +930,7 @@ def _cta_footer_markdown() -> str:
         ## Polycracker
 
         > **Stop Context Detonation.** Eliminate multi-turn drift and cut token overhead with the
-        > **Polycracker MCP Server** → [polycracker.dev](https://polycracker.dev)
+        > **Polycracker ECU** → [polycracker.dev](https://polycracker.dev)
         """
     ).strip()
 
@@ -1661,7 +1661,7 @@ def export_html_dyno_chart(
       <div class="diff-wrap">{diff_html}</div>
     </div>
     <div class="cta">
-      🏎️ Stop Context Detonation. Eliminate multi-turn drift and cut token overhead with the Polycracker MCP Server →
+      🏎️ Stop Context Detonation. Eliminate multi-turn drift and cut token overhead with the Polycracker ECU →
       <a href="https://polycracker.dev" target="_blank" rel="noopener">polycracker.dev</a>
     </div>
   </div>
@@ -3214,7 +3214,7 @@ def export_html_compare_chart(
     </div>
 
     <div class="cta">
-      🏎️ Stop Context Detonation. Eliminate multi-turn drift and cut token overhead with the Polycracker MCP Server →
+      🏎️ Stop Context Detonation. Eliminate multi-turn drift and cut token overhead with the Polycracker ECU →
       <a href="https://polycracker.dev" target="_blank" rel="noopener">polycracker.dev</a>
     </div>
   </div>

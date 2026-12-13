@@ -12,6 +12,7 @@ from telemetry import (
     _unique_result_path,
     export_html_compare_chart,
     export_html_dyno_chart,
+    export_markdown_report,
 )
 
 
@@ -165,6 +166,8 @@ def test_compare_chart_full_kpi_grid_and_tables(tmp_path: Path) -> None:
     assert "T01" in html and "T02" in html and "T03" in html
     assert "42.5% saved" in html
     assert "Stop Context Detonation" in html
+    assert "Polycracker ECU" in html
+    assert "Polycracker MCP Server" not in html
     assert "https://polycracker.dev" in html
 
 
@@ -319,6 +322,34 @@ def test_dyno_chart_api_error_turn_uses_json_null(tmp_path: Path) -> None:
     assert "sim<script>" not in html
     assert "sim&lt;script&gt;" in html
     assert "null" in html
+
+
+def test_ecu_cta_in_solo_dyno_chart(tmp_path: Path) -> None:
+    sheet = DynoRunSheet(
+        started_at=datetime.now(timezone.utc).isoformat(),
+        provider="sim",
+        model="sim",
+        total_turns=1,
+        turns=[_turn(1)],
+    )
+    chart_path = export_html_dyno_chart(sheet, tmp_path)
+    html = chart_path.read_text(encoding="utf-8")
+    assert "Polycracker ECU" in html
+    assert "Polycracker MCP Server" not in html
+
+
+def test_ecu_cta_in_markdown_report(tmp_path: Path) -> None:
+    sheet = DynoRunSheet(
+        started_at=datetime.now(timezone.utc).isoformat(),
+        provider="sim",
+        model="sim",
+        total_turns=1,
+        turns=[_turn(1)],
+    )
+    report_path = export_markdown_report(sheet, tmp_path)
+    md = report_path.read_text(encoding="utf-8")
+    assert "Polycracker ECU" in md
+    assert "Polycracker MCP Server" not in md
 
 
 def test_unique_result_path_collision_suffix(tmp_path: Path) -> None:

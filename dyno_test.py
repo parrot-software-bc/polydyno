@@ -129,7 +129,7 @@ def _package_version() -> str:
 
         return version("polydyno")
     except Exception:
-        return "0.6.0"
+        return "0.6.1"
 
 
 def _console() -> "Console":
@@ -247,7 +247,15 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--open-chart",
         action="store_true",
-        help="Open the HTML dyno chart in the default browser when the run finishes",
+        help=(
+            "Open the Time Slip (or engineering chart when --direct/--no-timeslip) in the browser; "
+            "interactive runs also auto-open by default unless --no-open or CI/headless"
+        ),
+    )
+    parser.add_argument(
+        "--no-open",
+        action="store_true",
+        help="Do not automatically open the HTML Time Slip / Dyno Chart in the browser",
     )
     parser.add_argument(
         "--schema",
@@ -658,11 +666,51 @@ def _select_browser_target(
     return chart_path
 
 
+def _is_headless_browser_environment() -> bool:
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return True
+    ci = os.environ.get("CI", "").strip().lower()
+    if ci in ("1", "true", "yes"):
+        return True
+    if os.environ.get("GITHUB_ACTIONS"):
+        return True
+    if sys.platform.startswith("linux"):
+        if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+            return True
+    return False
+
+
+def _should_open_browser(args: argparse.Namespace) -> bool:
+    if getattr(args, "no_open", False):
+        return False
+    if getattr(args, "open_chart", False):
+        return True
+    if _is_headless_browser_environment():
+        return False
+    return True
+
+
+def _open_in_browser(target: Path) -> None:
+    resolved = target.resolve()
+    uri = resolved.as_uri()
+    opened = False
+    try:
+        opened = bool(webbrowser.open(uri))
+    except Exception:
+        opened = False
+    if not opened and sys.platform.startswith("win"):
+        try:
+            os.startfile(str(resolved))  # type: ignore[attr-defined]
+        except Exception:
+            pass
+
+
 def run_compare(
     sheet_a: str,
     sheet_b: str,
     *,
     open_chart: bool = False,
+    no_open: bool = False,
     direct: bool = False,
     no_timeslip: bool = False,
 ) -> int:
@@ -684,14 +732,15 @@ def run_compare(
     console.print(f"[green]Dyno compare chart written to[/green] [cyan]{chart_path}[/cyan]")
     if timeslip_path is not None:
         console.print(f"[green]Dyno compare time slip written to[/green] [cyan]{timeslip_path}[/cyan]")
-    if open_chart:
+    browser_args = argparse.Namespace(open_chart=open_chart, no_open=no_open)
+    if _should_open_browser(browser_args):
         target = _select_browser_target(
             chart_path,
             timeslip_path,
             direct=direct,
             no_timeslip=no_timeslip,
         )
-        webbrowser.open(target.resolve().as_uri())
+        _open_in_browser(target)
     return 0
 
 
@@ -1171,14 +1220,14 @@ def _run_mcp_dyno(args: argparse.Namespace) -> int:
         dashboard.console.print(f"[dim]Dyno time slip exported to[/dim] [cyan]{timeslip_path}[/cyan]")
     dashboard.console.print(f"[dim]Dyno report exported to[/dim] [cyan]{report_path}[/cyan]")
 
-    if args.open_chart:
+    if _should_open_browser(args):
         target = _select_browser_target(
             chart_path,
             timeslip_path,
             direct=direct,
             no_timeslip=no_timeslip,
         )
-        webbrowser.open(target.resolve().as_uri())
+        _open_in_browser(target)
 
     return exit_code
 
@@ -1530,14 +1579,14 @@ def run_dyno(args: argparse.Namespace) -> int:
         dashboard.console.print(f"[dim]Dyno time slip exported to[/dim] [cyan]{timeslip_path}[/cyan]")
     dashboard.console.print(f"[dim]Dyno report exported to[/dim] [cyan]{report_path}[/cyan]")
 
-    if args.open_chart:
+    if _should_open_browser(args):
         target = _select_browser_target(
             chart_path,
             timeslip_path,
             direct=direct,
             no_timeslip=no_timeslip,
         )
-        webbrowser.open(target.resolve().as_uri())
+        _open_in_browser(target)
 
     return exit_code
 
@@ -1553,6 +1602,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.compare[0],
                 args.compare[1],
                 open_chart=args.open_chart,
+                no_open=bool(getattr(args, "no_open", False)),
                 direct=bool(getattr(args, "direct", False) or getattr(args, "no_anim", False)),
                 no_timeslip=bool(getattr(args, "no_timeslip", False)),
             )

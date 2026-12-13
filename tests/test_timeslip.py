@@ -374,6 +374,9 @@ def test_cli_flags_and_browser_open_routing(
     args_no_slip = _parse_args(["--mode", "sim", "--open-chart", "--no-timeslip"])
     assert args_no_slip.no_timeslip is True
 
+    args_no_open = _parse_args(["--mode", "sim", "--no-open"])
+    assert args_no_open.no_open is True
+
     # Browser routing via run_compare + main with mocked webbrowser.open
     sheet_a = _make_sheet(tag="a_run", input_per_turn=6000)
     sheet_b = _make_sheet(tag="b_run", input_per_turn=4500)
@@ -432,3 +435,54 @@ def test_single_pull_cli_browser_routing(
     after_count = len(list((tmp_path / "results").glob("dyno_timeslip_*.html")))
     assert after_count == before_count
     assert "dyno_chart_" in opened[-1]
+
+
+def _clear_headless_browser_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.setenv("DISPLAY", "1")
+
+
+def test_default_interactive_auto_opens_timeslip(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _clear_headless_browser_env(monkeypatch)
+    opened: list[str] = []
+    monkeypatch.setattr("dyno_test.webbrowser.open", lambda url: opened.append(url) or True)
+
+    code = main(["--mode", "sim", "--track", "mcp", "--max-turns", "3"])
+    assert code == 0
+    assert len(opened) == 1
+    assert "dyno_timeslip_" in opened[-1]
+
+
+def test_no_open_suppresses_browser(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _clear_headless_browser_env(monkeypatch)
+    opened: list[str] = []
+    monkeypatch.setattr("dyno_test.webbrowser.open", lambda url: opened.append(url) or True)
+
+    code = main(["--mode", "sim", "--track", "mcp", "--max-turns", "3", "--no-open"])
+    assert code == 0
+    assert opened == []
+
+
+def test_ci_env_suppresses_default_auto_open(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setenv("CI", "true")
+    opened: list[str] = []
+    monkeypatch.setattr("dyno_test.webbrowser.open", lambda url: opened.append(url) or True)
+
+    code = main(["--mode", "sim", "--track", "mcp", "--max-turns", "3"])
+    assert code == 0
+    assert opened == []
