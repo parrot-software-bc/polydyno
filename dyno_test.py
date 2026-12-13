@@ -69,6 +69,11 @@ from telemetry import (
     scoring_version_compare_banner,
     verify_sheet_integrity,
 )
+from timeslip import (
+    export_compare_timeslip_html_from_paths,
+    export_timeslip_html,
+    find_ghost_sheet,
+)
 from validator import ValidationResult, extract_sql_block, load_invariants, validate_response
 from bundle_paths import bundle_data_root
 from workload import (
@@ -124,7 +129,7 @@ def _package_version() -> str:
 
         return version("polydyno")
     except Exception:
-        return "0.5.0"
+        return "0.6.0"
 
 
 def _console() -> "Console":
@@ -333,6 +338,20 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action=argparse.BooleanOptionalAction,
         default=False,
         help="Attach Anthropic ephemeral prompt-cache breakpoints on live Anthropic requests (default: off)",
+    )
+    parser.add_argument(
+        "--direct",
+        "--no-anim",
+        action="store_true",
+        default=False,
+        dest="direct",
+        help="With --open-chart, bypass the Time Slip front door and open the full HTML chart directly",
+    )
+    parser.add_argument(
+        "--no-timeslip",
+        action="store_true",
+        default=False,
+        help="Skip emitting the companion drag-strip Time Slip HTML file",
     )
     parser.add_argument(
         "--version",
@@ -627,17 +646,52 @@ def run_verify(sheet_path: str) -> int:
     return 1
 
 
-def run_compare(sheet_a: str, sheet_b: str, *, open_chart: bool = False) -> int:
+def _select_browser_target(
+    chart_path: Path,
+    timeslip_path: Path | None,
+    *,
+    direct: bool = False,
+    no_timeslip: bool = False,
+) -> Path:
+    if timeslip_path is not None and not direct and not no_timeslip:
+        return timeslip_path
+    return chart_path
+
+
+def run_compare(
+    sheet_a: str,
+    sheet_b: str,
+    *,
+    open_chart: bool = False,
+    direct: bool = False,
+    no_timeslip: bool = False,
+) -> int:
     report_path = export_markdown_report_from_paths(sheet_a, sheet_b)
     chart_path = export_html_compare_chart_from_paths(sheet_a, sheet_b)
+    timeslip_path: Path | None = None
+    if not no_timeslip:
+        timeslip_path = export_compare_timeslip_html_from_paths(
+            sheet_a,
+            sheet_b,
+            chart_filename=chart_path.name,
+            results_dir=chart_path.parent,
+        )
     console = _console()
     banner = scoring_version_compare_banner(load_dyno_sheet(sheet_a), load_dyno_sheet(sheet_b))
     if banner:
         console.print(f"[yellow]{banner}[/yellow]")
     console.print(f"[green]Dyno compare report written to[/green] [cyan]{report_path}[/cyan]")
     console.print(f"[green]Dyno compare chart written to[/green] [cyan]{chart_path}[/cyan]")
+    if timeslip_path is not None:
+        console.print(f"[green]Dyno compare time slip written to[/green] [cyan]{timeslip_path}[/cyan]")
     if open_chart:
-        webbrowser.open(chart_path.resolve().as_uri())
+        target = _select_browser_target(
+            chart_path,
+            timeslip_path,
+            direct=direct,
+            no_timeslip=no_timeslip,
+        )
+        webbrowser.open(target.resolve().as_uri())
     return 0
 
 
@@ -1098,13 +1152,33 @@ def _run_mcp_dyno(args: argparse.Namespace) -> int:
     export_path = export_dyno_sheet(sheet)
     chart_path = export_html_dyno_chart(sheet)
     report_path = export_markdown_report(sheet)
+    no_timeslip = bool(getattr(args, "no_timeslip", False))
+    direct = bool(getattr(args, "direct", False) or getattr(args, "no_anim", False))
+    timeslip_path: Path | None = None
+    if not no_timeslip:
+        ghost_match = find_ghost_sheet(sheet, export_path, results_dir=export_path.parent)
+        ghost_sheet = ghost_match[0] if ghost_match is not None else None
+        timeslip_path = export_timeslip_html(
+            sheet,
+            chart_filename=chart_path.name,
+            ghost_sheet=ghost_sheet,
+            results_dir=export_path.parent,
+        )
     render_summary(sheet, console=console)
     dashboard.console.print(f"\n[dim]Dyno sheet exported to[/dim] [cyan]{export_path}[/cyan]")
     dashboard.console.print(f"[dim]Dyno chart exported to[/dim] [cyan]{chart_path}[/cyan]")
+    if timeslip_path is not None:
+        dashboard.console.print(f"[dim]Dyno time slip exported to[/dim] [cyan]{timeslip_path}[/cyan]")
     dashboard.console.print(f"[dim]Dyno report exported to[/dim] [cyan]{report_path}[/cyan]")
 
     if args.open_chart:
-        webbrowser.open(chart_path.resolve().as_uri())
+        target = _select_browser_target(
+            chart_path,
+            timeslip_path,
+            direct=direct,
+            no_timeslip=no_timeslip,
+        )
+        webbrowser.open(target.resolve().as_uri())
 
     return exit_code
 
@@ -1437,13 +1511,33 @@ def run_dyno(args: argparse.Namespace) -> int:
     export_path = export_dyno_sheet(sheet)
     chart_path = export_html_dyno_chart(sheet)
     report_path = export_markdown_report(sheet)
+    no_timeslip = bool(getattr(args, "no_timeslip", False))
+    direct = bool(getattr(args, "direct", False) or getattr(args, "no_anim", False))
+    timeslip_path: Path | None = None
+    if not no_timeslip:
+        ghost_match = find_ghost_sheet(sheet, export_path, results_dir=export_path.parent)
+        ghost_sheet = ghost_match[0] if ghost_match is not None else None
+        timeslip_path = export_timeslip_html(
+            sheet,
+            chart_filename=chart_path.name,
+            ghost_sheet=ghost_sheet,
+            results_dir=export_path.parent,
+        )
     render_summary(sheet, console=console)
     dashboard.console.print(f"\n[dim]Dyno sheet exported to[/dim] [cyan]{export_path}[/cyan]")
     dashboard.console.print(f"[dim]Dyno chart exported to[/dim] [cyan]{chart_path}[/cyan]")
+    if timeslip_path is not None:
+        dashboard.console.print(f"[dim]Dyno time slip exported to[/dim] [cyan]{timeslip_path}[/cyan]")
     dashboard.console.print(f"[dim]Dyno report exported to[/dim] [cyan]{report_path}[/cyan]")
 
     if args.open_chart:
-        webbrowser.open(chart_path.resolve().as_uri())
+        target = _select_browser_target(
+            chart_path,
+            timeslip_path,
+            direct=direct,
+            no_timeslip=no_timeslip,
+        )
+        webbrowser.open(target.resolve().as_uri())
 
     return exit_code
 
@@ -1455,7 +1549,13 @@ def main(argv: list[str] | None = None) -> int:
         if getattr(args, "verify", None):
             return run_verify(args.verify)
         if args.compare:
-            return run_compare(args.compare[0], args.compare[1], open_chart=args.open_chart)
+            return run_compare(
+                args.compare[0],
+                args.compare[1],
+                open_chart=args.open_chart,
+                direct=bool(getattr(args, "direct", False) or getattr(args, "no_anim", False)),
+                no_timeslip=bool(getattr(args, "no_timeslip", False)),
+            )
         return run_dyno(args)
     except KeyboardInterrupt:
         print("\nInterrupted.", file=sys.stderr)
