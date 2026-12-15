@@ -86,6 +86,25 @@ V2_THERMAL_MIN = 0.20
 SCORING_VERSION_V2 = "2.0"
 SHEET_SEAL_SCHEMA = "polycracker-dyno/sheet-seal/v1"
 
+# Shared overflow guards for solo + compare HTML exports (grid/flex children, long IDs).
+_CHART_OVERFLOW_SAFE_CSS = """
+    html { overflow-x: clip; }
+    body { overflow-x: clip; max-width: 100vw; }
+    .wrap, .panel { min-width: 0; max-width: 100%; }
+    .kpis > .kpi { min-width: 0; }
+    .kpi strong, .verify, .sub, h1, .poly-sub, label { overflow-wrap: anywhere; word-break: break-word; }
+"""
+_COMPARE_OVERFLOW_SAFE_CSS = """
+    .hero-grid > * { min-width: 0; }
+    .hero-side { min-width: 0; }
+    .hero-label, .hero-meta { overflow-wrap: anywhere; word-break: break-word; }
+    .run-stack, .crc-grid-card { min-width: 0; max-width: 100%; }
+    .ab-row { min-width: 0; max-width: 100%; }
+    .ab-val { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; word-break: break-word; }
+    .crc-compare-grid > .run-stack { min-width: 0; }
+    .table-wrap { max-width: 100%; }
+"""
+
 
 class TurnRecord(BaseModel):
     turn: int
@@ -810,6 +829,33 @@ def compute_cache_reality_check(
     human_savings_pct = (
         100.0 * (uncached_total - human_total) / uncached_total if uncached_total > 0 else 0.0
     )
+
+    actual_usd = float(sheet.turns[-1].cumulative_cost_usd) if sheet.turns else 0.0
+    actual_out_bill = 0.0
+    for t in sheet.turns:
+        cur_in = max(0, int(t.input_tokens))
+        cur_out = max(0, int(t.output_tokens))
+        actual_out_bill += compute_turn_cost_usd(
+            model,
+            provider,
+            uncached_input_tokens=0,
+            output_tokens=cur_out,
+            total_prompt_tokens=cur_in,
+        )
+    actual_output_share_pct = (
+        (100.0 * actual_out_bill / actual_usd) if actual_usd > 0 else 0.0
+    )
+    actual_savings_vs_uncached_pct = (
+        (100.0 * (uncached_total - actual_usd) / uncached_total)
+        if uncached_total > 0
+        else 0.0
+    )
+    prompt_cache_on = bool(sheet.metadata.get("anthropic_prompt_cache"))
+    if prompt_cache_on:
+        prompt_cache_note = "Anthropic ephemeral prompt caching ON (live run)"
+    else:
+        prompt_cache_note = "Provider prompt caching OFF"
+
     return {
         "provider": provider,
         "model": model,
@@ -836,22 +882,38 @@ def compute_cache_reality_check(
         "human_output_usd": round(human_out_total, 6),
         "human_output_share_pct": round(human_out_pct, 1),
         "human_savings_pct": round(human_savings_pct, 1),
+        "actual_usd": round(actual_usd, 6),
+        "actual_output_share_pct": round(actual_output_share_pct, 1),
+        "actual_savings_vs_uncached_pct": round(actual_savings_vs_uncached_pct, 1),
+        "prompt_cache_on": prompt_cache_on,
+        "prompt_cache_note": prompt_cache_note,
     }
+
+
+def _fmt_crc_vs_uncached_pct(savings_pct: float) -> str:
+    if abs(savings_pct) < 0.05:
+        return "0.0%"
+    if savings_pct > 0:
+        return f"-{savings_pct:.1f}%"
+    return f"+{abs(savings_pct):.1f}%"
 
 
 def _cache_reality_markdown(crc: dict[str, Any], *, heading: str = "## Cache Reality Check") -> str:
     ttl = crc["human_ttl_turns"]
+    cache_note = crc.get("prompt_cache_note", "Provider prompt caching OFF")
+    actual_vs = _fmt_crc_vs_uncached_pct(float(crc.get("actual_savings_vs_uncached_pct", 0.0)))
     return dedent(
         f"""
         {heading}
 
-        _Rate card: `{crc["rate_card_label"]}` · Zero extra API calls · TTL expiry interval: every {ttl} turns ({crc["human_ttl_resets"]} TTL resets, {crc["churn_resets"]} schema-churn resets)_
+        _Rate card: `{crc["rate_card_label"]}` · Zero extra API calls · **Row 0** is the recorded run total ({cache_note}). **Rows 1–3** are theoretical static-prefix models (mid-turn context trimming or schema churn can force cache-write overhead beyond these projections). Human-paced TTL expiry: every {ttl} turns ({crc["human_ttl_resets"]} TTL resets, {crc["churn_resets"]} schema-churn resets)._
 
-        | Scenario | Projected Cost (USD) | vs. Uncached | Output Tokens % of Bill |
-        | --- | ---: | ---: | ---: |
-        | 1. Uncached baseline | ${crc["uncached_usd"]:.4f} | — | {crc["uncached_output_share_pct"]:.1f}% |
-        | 2. Ideal warm cache (0 TTL misses) | **${crc["warm_usd"]:.4f}** | -{crc["warm_savings_pct"]:.1f}% | **{crc["warm_output_share_pct"]:.1f}%** |
-        | 3. Human-in-the-loop (TTL reset every {ttl} turns) | ${crc["human_usd"]:.4f} | -{crc["human_savings_pct"]:.1f}% | {crc["human_output_share_pct"]:.1f}% |
+        | # | Scenario | Cost (USD) | vs. Uncached | Output % of Bill |
+        | ---: | --- | ---: | ---: | ---: |
+        | 0 | **Actual recorded run** ({cache_note}) | **${crc.get("actual_usd", 0.0):.4f}** | {actual_vs} | **{crc.get("actual_output_share_pct", 0.0):.1f}%** |
+        | 1 | Uncached baseline | ${crc["uncached_usd"]:.4f} | — | {crc["uncached_output_share_pct"]:.1f}% |
+        | 2 | Theoretical warm cache (static prefix, 0 TTL misses) | **${crc["warm_usd"]:.4f}** | -{crc["warm_savings_pct"]:.1f}% | **{crc["warm_output_share_pct"]:.1f}%** |
+        | 3 | Theoretical human-paced cache (re-write every {ttl} turns) | ${crc["human_usd"]:.4f} | -{crc["human_savings_pct"]:.1f}% | {crc["human_output_share_pct"]:.1f}% |
         """
     ).strip()
 
@@ -863,42 +925,63 @@ def _cache_reality_html(
 ) -> str:
     ttl = crc["human_ttl_turns"]
     label = escape(str(crc["rate_card_label"]))
+    cache_note = escape(str(crc.get("prompt_cache_note", "Provider prompt caching OFF")))
+    actual_usd = float(crc.get("actual_usd", 0.0))
+    actual_out_pct = float(crc.get("actual_output_share_pct", 0.0))
+    actual_vs = escape(_fmt_crc_vs_uncached_pct(float(crc.get("actual_savings_vs_uncached_pct", 0.0))))
     return f"""
-    <div class="panel">
-      <h2 style="margin-top:0;margin-bottom:4px;font-size:1rem;">{escape(heading)}</h2>
-      <p style="margin:0 0 12px;font-size:0.82rem;color:var(--muted);">
-        Rate card: <strong>{label}</strong> · Zero extra API calls · Human-in-the-loop TTL expiry every {ttl} turns ({crc['human_ttl_resets']} TTL resets, {crc['churn_resets']} schema-churn resets)
+    <div class="crc-subpanel">
+      <h2 class="crc-heading">{escape(heading)}</h2>
+      <p class="crc-subtitle">
+        Rate card: <strong>{label}</strong> · Zero extra API calls ·
+        Row <strong>0</strong> is the recorded run ({cache_note}) ·
+        Rows <strong>1–3</strong> assume a <em>static prompt prefix</em>
+        (dynamic mid-turn trimming or schema churn adds cache-write overhead) ·
+        Human-paced TTL every {ttl} turns ({crc['human_ttl_resets']} TTL resets, {crc['churn_resets']} schema-churn resets)
       </p>
-      <table style="width:100%;border-collapse:collapse;font-size:0.84rem;">
-        <thead>
-          <tr style="border-bottom:1px solid var(--border);color:var(--muted);text-align:left;">
-            <th style="padding:6px 8px;">Scenario</th>
-            <th style="padding:6px 8px;text-align:right;">Projected Cost (USD)</th>
-            <th style="padding:6px 8px;text-align:right;">vs. Uncached</th>
-            <th style="padding:6px 8px;text-align:right;">Output % of Bill</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr style="border-bottom:1px solid rgba(48,54,61,0.5);">
-            <td style="padding:6px 8px;">1. Uncached baseline</td>
-            <td style="padding:6px 8px;text-align:right;font-variant-numeric:tabular-nums;">${crc['uncached_usd']:.4f}</td>
-            <td style="padding:6px 8px;text-align:right;color:var(--muted);">—</td>
-            <td style="padding:6px 8px;text-align:right;">{crc['uncached_output_share_pct']:.1f}%</td>
-          </tr>
-          <tr style="border-bottom:1px solid rgba(48,54,61,0.5);">
-            <td style="padding:6px 8px;"><strong>2. Ideal warm cache (machine-speed, 0 TTL misses)</strong></td>
-            <td style="padding:6px 8px;text-align:right;font-variant-numeric:tabular-nums;"><strong>${crc['warm_usd']:.4f}</strong></td>
-            <td style="padding:6px 8px;text-align:right;color:var(--good);">-{crc['warm_savings_pct']:.1f}%</td>
-            <td style="padding:6px 8px;text-align:right;"><strong>{crc['warm_output_share_pct']:.1f}%</strong></td>
-          </tr>
-          <tr>
-            <td style="padding:6px 8px;">3. Human-in-the-loop cache (re-write every {ttl} turns)</td>
-            <td style="padding:6px 8px;text-align:right;font-variant-numeric:tabular-nums;">${crc['human_usd']:.4f}</td>
-            <td style="padding:6px 8px;text-align:right;color:var(--accent);">-{crc['human_savings_pct']:.1f}%</td>
-            <td style="padding:6px 8px;text-align:right;">{crc['human_output_share_pct']:.1f}%</td>
-          </tr>
-        </tbody>
-      </table>
+      <div class="crc-table-scroll">
+        <table class="crc-table crc-table-compact">
+          <thead>
+            <tr>
+              <th class="num">#</th>
+              <th>Scenario</th>
+              <th class="num">Cost (USD)</th>
+              <th class="num">Vs. uncached</th>
+              <th class="num">Out %</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr class="crc-recorded">
+              <td class="num">0</td>
+              <td><strong>Actual recorded run</strong> ({cache_note})</td>
+              <td class="num"><strong>${actual_usd:.4f}</strong></td>
+              <td class="num">{actual_vs}</td>
+              <td class="num"><strong>{actual_out_pct:.1f}%</strong></td>
+            </tr>
+            <tr>
+              <td class="num">1</td>
+              <td>Uncached baseline</td>
+              <td class="num">${crc['uncached_usd']:.4f}</td>
+              <td class="num crc-muted">—</td>
+              <td class="num">{crc['uncached_output_share_pct']:.1f}%</td>
+            </tr>
+            <tr>
+              <td class="num">2</td>
+              <td><strong>Theoretical warm cache (static prefix, 0 TTL misses)</strong></td>
+              <td class="num"><strong>${crc['warm_usd']:.4f}</strong></td>
+              <td class="num crc-good">-{crc['warm_savings_pct']:.1f}%</td>
+              <td class="num"><strong>{crc['warm_output_share_pct']:.1f}%</strong></td>
+            </tr>
+            <tr>
+              <td class="num">3</td>
+              <td>Theoretical human-paced cache (re-write every {ttl} turns)</td>
+              <td class="num">${crc['human_usd']:.4f}</td>
+              <td class="num crc-accent">-{crc['human_savings_pct']:.1f}%</td>
+              <td class="num">{crc['human_output_share_pct']:.1f}%</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
     </div>"""
 
 
@@ -908,7 +991,7 @@ def _build_harness_summary(sheet: DynoRunSheet, latency: dict[str, float], crc: 
     first_drift = _first_drift_turn(sheet)
     failed_turn = next((t for t in turns if not t.invariant_intact), None)
     return {
-        "schema_version": "0.7.0",
+        "schema_version": "0.7.1",
         "run_mode": run_mode_label(sheet),
         "run_mode_badge": run_mode_badge(sheet),
         "track": str(sheet.metadata.get("track", "sql")),
@@ -1940,6 +2023,7 @@ def export_html_dyno_chart(
       --border: #30363d;
     }}
     * {{ box-sizing: border-box; }}
+    {_CHART_OVERFLOW_SAFE_CSS}
     body {{
       margin: 0;
       font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
@@ -2053,11 +2137,21 @@ def export_html_dyno_chart(
     }}
     .crc-meta {{ margin: 0 0 10px; font-size: 0.82rem; color: var(--muted); }}
     .crc-note {{ margin: 8px 0 0; font-size: 0.78rem; color: var(--muted); }}
+    .crc-subpanel {{ min-width: 0; }}
+    .crc-heading {{ margin: 0 0 4px; font-size: 1rem; }}
+    .crc-subtitle {{ margin: 0 0 10px; font-size: 0.78rem; color: var(--muted); line-height: 1.45; }}
+    .crc-table-scroll {{ overflow-x: auto; max-width: 100%; -webkit-overflow-scrolling: touch; }}
     .crc-table {{ width: 100%; border-collapse: collapse; font-size: 0.84rem; }}
     .crc-table th, .crc-table td {{ padding: 7px 10px; border-bottom: 1px solid #21262d; text-align: left; }}
     .crc-table th {{ color: var(--muted); font-size: 0.74rem; text-transform: uppercase; letter-spacing: 0.04em; }}
     .crc-table .num {{ text-align: right; font-variant-numeric: tabular-nums; }}
     .crc-table .crc-warn td {{ background: rgba(240, 136, 62, 0.08); }}
+    .crc-table-compact th, .crc-table-compact td {{ padding: 4px 6px; font-size: 0.76rem; }}
+    .crc-table-compact th {{ white-space: nowrap; }}
+    .crc-recorded td {{ background: rgba(88, 166, 255, 0.06); }}
+    .crc-muted {{ color: var(--muted); }}
+    .crc-good {{ color: var(--good); }}
+    .crc-accent {{ color: var(--accent); }}
   </style>
 </head>
 <body>
@@ -3448,6 +3542,8 @@ def export_html_compare_chart(
       --border: #30363d;
     }}
     * {{ box-sizing: border-box; }}
+    {_CHART_OVERFLOW_SAFE_CSS}
+    {_COMPARE_OVERFLOW_SAFE_CSS}
     body {{
       margin: 0;
       font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
@@ -3567,11 +3663,21 @@ def export_html_compare_chart(
     }}
     .crc-meta {{ margin: 0 0 8px; font-size: 0.80rem; color: var(--muted); }}
     .crc-note {{ margin: 8px 0 0; font-size: 0.76rem; color: var(--muted); }}
+    .crc-subpanel {{ min-width: 0; }}
+    .crc-heading {{ margin: 0 0 4px; font-size: 0.92rem; line-height: 1.3; }}
+    .crc-subtitle {{ margin: 0 0 8px; font-size: 0.72rem; color: var(--muted); line-height: 1.4; }}
+    .crc-table-scroll {{ overflow-x: auto; max-width: 100%; -webkit-overflow-scrolling: touch; }}
     .crc-table {{ width: 100%; border-collapse: collapse; font-size: 0.82rem; }}
     .crc-table th, .crc-table td {{ padding: 6px 8px; border-bottom: 1px solid #21262d; text-align: left; }}
     .crc-table th {{ color: var(--muted); font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.04em; }}
     .crc-table .num {{ text-align: right; font-variant-numeric: tabular-nums; }}
     .crc-table .crc-warn td {{ background: rgba(240, 136, 62, 0.08); }}
+    .crc-table-compact th, .crc-table-compact td {{ padding: 3px 5px; font-size: 0.7rem; }}
+    .crc-table-compact th {{ white-space: nowrap; }}
+    .crc-recorded td {{ background: rgba(88, 166, 255, 0.06); }}
+    .crc-muted {{ color: var(--muted); }}
+    .crc-good {{ color: var(--good); }}
+    .crc-accent {{ color: var(--accent); }}
     .ab-row {{
       display: flex;
       align-items: baseline;
@@ -3591,7 +3697,7 @@ def export_html_compare_chart(
     }}
     .tag-a {{ background: rgba(88, 166, 255, 0.16); color: var(--accent); }}
     .tag-b {{ background: rgba(63, 185, 80, 0.16); color: var(--good); }}
-    .ab-val {{ font-weight: 600; word-break: break-word; }}
+    .ab-val {{ font-weight: 600; overflow-wrap: anywhere; word-break: break-word; }}
     .kpi-delta {{ margin-top: 6px; }}
     .delta {{
       display: inline-block;
@@ -3673,6 +3779,9 @@ def export_html_compare_chart(
       grid-template-columns: repeat(2, minmax(0, 1fr));
       gap: 14px;
       margin-top: 12px;
+    }}
+    .autopsy-grid > .run-stack {{
+      min-width: 0;
     }}
     @media (max-width: 860px) {{
       .autopsy-grid {{ grid-template-columns: 1fr; }}
@@ -3921,9 +4030,9 @@ def export_html_compare_chart(
 
     <div class="panel">
       <h2>💸 Cache Reality Check (A vs B)</h2>
-      <div class="autopsy-grid">
-        <div class="run-stack">{crc_a_html}</div>
-        <div class="run-stack">{crc_b_html}</div>
+      <div class="autopsy-grid crc-compare-grid">
+        <div class="run-stack crc-grid-card">{crc_a_html}</div>
+        <div class="run-stack crc-grid-card">{crc_b_html}</div>
       </div>
     </div>
 

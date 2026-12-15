@@ -139,7 +139,7 @@ def _package_version() -> str:
 
         return version("polydyno")
     except Exception:
-        return "0.7.0"
+        return "0.7.1"
 
 
 def _console() -> "Console":

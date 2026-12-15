@@ -696,9 +696,9 @@ def _render_receipt_html(payload: dict[str, Any]) -> str:
               <td class="m-delta sub-delta">MED {escape(med_delta_txt)} | P95 {escape(p95_delta_txt)} | WALL {escape(wall_delta_txt)}</td>
             </tr>""",
             f"""<tr class="metric-main">
-              <td class="m-key">CACHE REALITY (WARM)</td>
+              <td class="m-key">MODELED WARM FLOOR</td>
               <td class="m-val">${top.get("cache_reality_warm_usd", 0.0):.4f} ({top.get("cache_reality_output_share_pct", 0.0):.0f}% out) -> <strong>${bot.get("cache_reality_warm_usd", 0.0):.4f} ({bot.get("cache_reality_output_share_pct", 0.0):.0f}% out)</strong></td>
-              <td class="m-delta"><span class="sub-delta">WARM CACHE</span></td>
+              <td class="m-delta"><span class="sub-delta">STATIC PREFIX (NOT RECORDED)</span></td>
             </tr>""",
             f"""<tr class="metric-main">
               <td class="m-key">BSFC / BLOAT</td>
@@ -778,9 +778,9 @@ def _render_receipt_html(payload: dict[str, Any]) -> str:
               <td class="m-delta sub-delta">WALL TIME</td>
             </tr>""",
             f"""<tr class="metric-main">
-              <td class="m-key">CACHE REALITY (WARM)</td>
+              <td class="m-key">MODELED WARM FLOOR</td>
               <td class="m-val"><strong>${bot.get("cache_reality_warm_usd", 0.0):.4f}</strong> ({bot.get("cache_reality_output_share_pct", 0.0):.0f}% output share)</td>
-              <td class="m-delta"><span class="sub-delta">{escape(str(bot.get("cache_reality_label") or "WARM CACHE")[:28])}</span></td>
+              <td class="m-delta"><span class="sub-delta">STATIC PREFIX · NOT EST. COST</span></td>
             </tr>""",
             f"""<tr class="metric-main">
               <td class="m-key">BSFC / BLOAT</td>
@@ -820,11 +820,13 @@ def _render_receipt_html(payload: dict[str, Any]) -> str:
           {hero_score_html}
         </div>
         <div class="tear-line"></div>
-        <table class="metrics-table" aria-label="Time Slip Metrics">
-          <tbody>
-            {"".join(metrics_rows)}
-          </tbody>
-        </table>
+        <div class="metrics-table-scroll">
+          <table class="metrics-table" aria-label="Time Slip Metrics">
+            <tbody>
+              {"".join(metrics_rows)}
+            </tbody>
+          </table>
+        </div>
         <div class="tear-line"></div>
         <div class="receipt-foot">
           <div class="verify-line">{escape(footer_line)}</div>
@@ -873,6 +875,7 @@ def render_timeslip_html(
       --cyan: #38bdf8;
     }}
     * {{ box-sizing: border-box; }}
+    html {{ overflow-x: clip; }}
     body {{
       margin: 0;
       padding: 18px 14px 36px;
@@ -881,10 +884,13 @@ def render_timeslip_html(
       font-family: ui-monospace, "Cascadia Mono", "SFMono-Regular", Menlo, Consolas, monospace;
       line-height: 1.45;
       min-height: 100vh;
+      overflow-x: clip;
+      max-width: 100vw;
     }}
     .wrap {{
       max-width: 860px;
       margin: 0 auto;
+      min-width: 0;
     }}
     .stage-card {{
       background: var(--panel);
@@ -892,6 +898,8 @@ def render_timeslip_html(
       border-radius: 10px;
       padding: 12px;
       box-shadow: 0 14px 36px rgba(0, 0, 0, 0.45);
+      min-width: 0;
+      max-width: 100%;
     }}
     .stage-bar {{
       display: flex;
@@ -1080,6 +1088,8 @@ def render_timeslip_html(
       display: block;
     }}
     .receipt-content {{
+      min-width: 0;
+      max-width: 100%;
       transition: filter 0.45s ease, opacity 0.45s ease, max-height 0.55s ease;
     }}
     .receipt.staging .receipt-content {{
@@ -1147,12 +1157,15 @@ def render_timeslip_html(
     .receipt {{
       margin: 18px auto 0;
       max-width: 680px;
+      width: 100%;
+      min-width: 0;
       background: linear-gradient(180deg, #131821 0%, #0f131b 100%);
       border: 1px solid #2b3648;
       border-radius: 8px;
       padding: 0 20px 20px;
       box-shadow: 0 18px 40px rgba(0, 0, 0, 0.5);
       transition: opacity 0.35s ease, transform 0.35s ease;
+      overflow-x: clip;
     }}
     .receipt.staging {{
       opacity: 0.92;
@@ -1187,6 +1200,8 @@ def render_timeslip_html(
       letter-spacing: 0.1em;
       color: var(--muted);
       text-transform: uppercase;
+      overflow-wrap: anywhere;
+      word-break: break-word;
     }}
     .lane-tags {{
       margin-top: 10px;
@@ -1196,6 +1211,8 @@ def render_timeslip_html(
       align-items: center;
       gap: 8px;
       font-size: 11px;
+      min-width: 0;
+      max-width: 100%;
     }}
     .lane-pill {{
       padding: 3px 8px;
@@ -1204,6 +1221,9 @@ def render_timeslip_html(
       background: #0b0f16;
       font-weight: 700;
       letter-spacing: 0.04em;
+      max-width: 100%;
+      overflow-wrap: anywhere;
+      word-break: break-word;
     }}
     .lane-a {{ color: #cbd5e1; border-color: #475569; }}
     .lane-b {{ color: var(--amber); border-color: rgba(245, 158, 11, 0.5); }}
@@ -1253,7 +1273,9 @@ def render_timeslip_html(
       margin: 4px 0 14px;
     }}
     .score-col {{
-      min-width: 130px;
+      min-width: 0;
+      max-width: 100%;
+      flex: 1 1 120px;
     }}
     .score-label {{
       font-size: 11px;
@@ -1310,6 +1332,7 @@ def render_timeslip_html(
       display: flex;
       flex-direction: column;
       gap: 3px;
+      min-width: 0;
     }}
     .sc-key {{
       font-size: 10px;
@@ -1320,17 +1343,28 @@ def render_timeslip_html(
       font-size: 12px;
       color: var(--text);
       font-variant-numeric: tabular-nums;
+      overflow-wrap: anywhere;
+      word-break: break-word;
     }}
     .txt-good {{ color: var(--green); }}
     .txt-bad {{ color: var(--red); }}
+    .metrics-table-scroll {{
+      overflow-x: auto;
+      max-width: 100%;
+      -webkit-overflow-scrolling: touch;
+    }}
     .metrics-table {{
       width: 100%;
+      min-width: 520px;
       border-collapse: collapse;
       font-variant-numeric: tabular-nums;
+      table-layout: fixed;
     }}
     .metrics-table td {{
       padding: 6px 4px;
       vertical-align: middle;
+      overflow-wrap: anywhere;
+      word-break: break-word;
     }}
     .metrics-table tr.metric-main td {{
       border-bottom: 1px dotted #253044;
@@ -1380,6 +1414,8 @@ def render_timeslip_html(
     .sub-delta {{
       font-size: 11px;
       color: var(--muted);
+      overflow-wrap: anywhere;
+      word-break: break-word;
     }}
     .receipt-foot {{
       text-align: center;

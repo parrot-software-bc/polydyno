@@ -212,7 +212,7 @@ def capture_mcp_tools_from_url(
         "params": {
             "protocolVersion": MCP_PROTOCOL_VERSION,
             "capabilities": {},
-            "clientInfo": {"name": "polydyno", "version": "0.7.0"},
+            "clientInfo": {"name": "polydyno", "version": "0.7.1"},
         },
     }
     try:

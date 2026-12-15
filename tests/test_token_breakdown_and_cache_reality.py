@@ -97,12 +97,16 @@ def test_mcp_sim_records_source_breakdown_and_renders_plot_and_footnote(
     assert 'id="dynoSourcePlot"' in html
     assert "client-side estimates reconciled to provider-reported input_tokens" in html
     assert "Cache Reality Check" in html
+    assert "Actual recorded run" in html
+    assert "crc-table-scroll" in html
     assert "SIMULATED" in html
 
     md = md_path.read_text(encoding="utf-8")
     assert "Token Source Breakdown" in md
     assert "client-side estimates reconciled to provider-reported `input_tokens`" in md
     assert "Cache Reality Check" in md
+    assert "Actual recorded run" in md
+    assert "static-prefix" in md.lower() or "static prefix" in md.lower()
     assert "SIMULATED" in md
     assert verify_sheet_integrity(sheet)[0]
 
@@ -143,6 +147,8 @@ def test_cache_reality_check_anthropic_openai_gemini_and_sim_option_a() -> None:
     assert crc_anth["human_ttl_resets"] >= 1
     assert crc_anth["warm_usd"] < crc_anth["human_usd"] < crc_anth["uncached_usd"]
     assert crc_anth["warm_output_share_pct"] > crc_anth["uncached_output_share_pct"]
+    assert "actual_usd" in crc_anth
+    assert "prompt_cache_note" in crc_anth
 
     # 2. OpenAI gpt-6.2-sol crossing >272k long-context cliff
     oa_turns = [
