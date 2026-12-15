@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
+import statistics
 from datetime import datetime, timezone
 from html import escape
 from pathlib import Path
@@ -93,6 +95,9 @@ class TurnRecord(BaseModel):
     cached_input_tokens: int = 0
     cache_creation_input_tokens: int = 0
     uncached_input_tokens: int = 0
+    schema_tokens: int = 0
+    tool_return_tokens: int = 0
+    history_tokens: int = 0
     schema_churn_event: bool = False
     schema_churn_delta_tools: int = 0
     schema_churn_manifest_chars: int = 0
@@ -622,6 +627,312 @@ def _output_efficiency_totals(sheet: DynoRunSheet) -> dict[str, Any]:
     }
 
 
+def compute_latency_stats(turns: list[TurnRecord]) -> dict[str, float]:
+    """Compute headline latency statistics from per-turn ``latency_ms`` values."""
+    if not turns:
+        return {
+            "total_wall_ms": 0.0,
+            "median_latency_ms": 0.0,
+            "p95_latency_ms": 0.0,
+            "avg_latency_ms": 0.0,
+        }
+    vals = sorted(max(0.0, float(t.latency_ms)) for t in turns)
+    n = len(vals)
+    total = sum(vals)
+    med = float(statistics.median(vals))
+    p95_idx = min(n - 1, max(0, math.ceil(0.95 * n) - 1))
+    p95 = float(vals[p95_idx])
+    return {
+        "total_wall_ms": round(total, 2),
+        "median_latency_ms": round(med, 2),
+        "p95_latency_ms": round(p95, 2),
+        "avg_latency_ms": round(total / n, 2),
+    }
+
+
+def _fmt_wall_time(ms: float) -> str:
+    if ms >= 1000.0:
+        return f"{ms / 1000.0:.2f}s ({ms:,.0f} ms)"
+    return f"{ms:,.1f} ms"
+
+
+def run_mode_label(sheet: DynoRunSheet) -> str:
+    raw = str(sheet.metadata.get("mode") or "").strip().lower()
+    if raw in ("sim", "live"):
+        return raw
+    if (sheet.provider or "").strip().lower() == "sim":
+        return "sim"
+    return "live"
+
+
+def run_mode_badge(sheet: DynoRunSheet) -> str:
+    return "SIMULATED" if run_mode_label(sheet) == "sim" else "LIVE API"
+
+
+def run_mode_compare_banner(sheet_a: DynoRunSheet, sheet_b: DynoRunSheet) -> str:
+    ma = run_mode_label(sheet_a)
+    mb = run_mode_label(sheet_b)
+    if ma != mb:
+        return (
+            f"🚨 MIXED RUN MODES: Run A is {run_mode_badge(sheet_a)} ({ma}) vs "
+            f"Run B is {run_mode_badge(sheet_b)} ({mb}) — simulated vs live comparisons are not apples-to-apples."
+        )
+    return ""
+
+
+def compute_cache_reality_check(
+    sheet: DynoRunSheet,
+    *,
+    human_ttl_turns: int | None = None,
+    reference_provider: str | None = None,
+) -> dict[str, Any]:
+    """Zero-cost 3-scenario rate-card cost projection from recorded per-turn tokens."""
+    from providers import DEFAULT_MODELS, ProviderName, compute_turn_cost_usd, effective_model_rates
+
+    ttl_raw = (
+        human_ttl_turns
+        if human_ttl_turns is not None
+        else sheet.metadata.get("cache_ttl_turns", 5)
+    )
+    ttl = max(1, int(ttl_raw or 5))
+    is_sim = run_mode_label(sheet) == "sim" or (sheet.provider or "").strip().lower() == "sim"
+    if is_sim:
+        raw_ref = str(
+            reference_provider
+            or sheet.metadata.get("reference_provider")
+            or "anthropic"
+        ).strip().lower()
+        provider: ProviderName = (
+            raw_ref if raw_ref in ("anthropic", "openai", "gemini") else "anthropic"  # type: ignore[assignment]
+        )
+        model = str(sheet.metadata.get("reference_model") or DEFAULT_MODELS[provider])
+        rate_label = f"SIMULATED — reference rates ({model})"
+    else:
+        raw_prov = (sheet.provider or "anthropic").strip().lower()
+        provider = (
+            raw_prov if raw_prov in ("anthropic", "openai", "gemini") else "anthropic"  # type: ignore[assignment]
+        )
+        model = sheet.model or DEFAULT_MODELS[provider]
+        rate_label = f"{provider}/{model}"
+
+    uncached_total = 0.0
+    uncached_out_total = 0.0
+    warm_total = 0.0
+    warm_out_total = 0.0
+    human_total = 0.0
+    human_out_total = 0.0
+    human_ttl_resets = 0
+    churn_resets = 0
+
+    prev_in_warm = 0
+    prev_in_human = 0
+
+    for idx, t in enumerate(sheet.turns):
+        cur_in = max(0, int(t.input_tokens))
+        cur_out = max(0, int(t.output_tokens))
+        churn = bool(getattr(t, "schema_churn_event", False))
+        if churn:
+            churn_resets += 1
+
+        # 1. Uncached baseline
+        u_turn = compute_turn_cost_usd(
+            model,
+            provider,
+            uncached_input_tokens=cur_in,
+            output_tokens=cur_out,
+            total_prompt_tokens=cur_in,
+        )
+        u_out = compute_turn_cost_usd(
+            model,
+            provider,
+            uncached_input_tokens=0,
+            output_tokens=cur_out,
+            total_prompt_tokens=cur_in,
+        )
+        uncached_total += u_turn
+        uncached_out_total += u_out
+
+        # Helper: bill fresh/written prefix properly (Gemini has no write surcharge through Dec 2026 → 1.0x uncached)
+        def _bill_cached_turn(read_tok: int, write_tok: int) -> float:
+            if provider == "gemini":
+                return compute_turn_cost_usd(
+                    model,
+                    provider,
+                    uncached_input_tokens=write_tok,
+                    output_tokens=cur_out,
+                    cached_input_tokens=read_tok,
+                    cache_creation_tokens=0,
+                    total_prompt_tokens=cur_in,
+                )
+            return compute_turn_cost_usd(
+                model,
+                provider,
+                uncached_input_tokens=0,
+                output_tokens=cur_out,
+                cached_input_tokens=read_tok,
+                cache_creation_tokens=write_tok,
+                total_prompt_tokens=cur_in,
+            )
+
+        # 2. Ideal warm cache (machine-speed loop, 0 TTL misses; churn resets prefix)
+        if idx == 0 or churn:
+            w_read, w_write = 0, cur_in
+        else:
+            w_read = min(prev_in_warm, cur_in)
+            w_write = max(0, cur_in - w_read)
+        warm_total += _bill_cached_turn(w_read, w_write)
+        warm_out_total += u_out
+        prev_in_warm = cur_in
+
+        # 3. Human-in-the-loop cache (TTL expiry every N turns forces full prefix re-write)
+        ttl_expired = idx > 0 and (idx % ttl == 0)
+        if ttl_expired:
+            human_ttl_resets += 1
+        if idx == 0 or churn or ttl_expired:
+            h_read, h_write = 0, cur_in
+        else:
+            h_read = min(prev_in_human, cur_in)
+            h_write = max(0, cur_in - h_read)
+        human_total += _bill_cached_turn(h_read, h_write)
+        human_out_total += u_out
+        prev_in_human = cur_in
+
+    max_in = max((max(0, int(t.input_tokens)) for t in sheet.turns), default=0)
+    base_in_rate, base_out_rate, cache_read_mult, cache_write_mult = effective_model_rates(
+        model, provider, max_in
+    )
+    warm_out_pct = (100.0 * warm_out_total / warm_total) if warm_total > 0 else 0.0
+    human_out_pct = (100.0 * human_out_total / human_total) if human_total > 0 else 0.0
+    uncached_out_pct = (100.0 * uncached_out_total / uncached_total) if uncached_total > 0 else 0.0
+    warm_savings_pct = (
+        100.0 * (uncached_total - warm_total) / uncached_total if uncached_total > 0 else 0.0
+    )
+    human_savings_pct = (
+        100.0 * (uncached_total - human_total) / uncached_total if uncached_total > 0 else 0.0
+    )
+    return {
+        "provider": provider,
+        "model": model,
+        "simulated_reference": is_sim,
+        "rate_card_label": rate_label,
+        "human_ttl_turns": ttl,
+        "human_ttl_resets": human_ttl_resets,
+        "churn_resets": churn_resets,
+        "peak_turn_input_tokens": max_in,
+        "peak_rates": {
+            "input_mtok": round(base_in_rate, 4),
+            "output_mtok": round(base_out_rate, 4),
+            "cache_read_mult": round(cache_read_mult, 4),
+            "cache_write_mult": round(cache_write_mult, 4),
+        },
+        "uncached_usd": round(uncached_total, 6),
+        "uncached_output_usd": round(uncached_out_total, 6),
+        "uncached_output_share_pct": round(uncached_out_pct, 1),
+        "warm_usd": round(warm_total, 6),
+        "warm_output_usd": round(warm_out_total, 6),
+        "warm_output_share_pct": round(warm_out_pct, 1),
+        "warm_savings_pct": round(warm_savings_pct, 1),
+        "human_usd": round(human_total, 6),
+        "human_output_usd": round(human_out_total, 6),
+        "human_output_share_pct": round(human_out_pct, 1),
+        "human_savings_pct": round(human_savings_pct, 1),
+    }
+
+
+def _cache_reality_markdown(crc: dict[str, Any], *, heading: str = "## Cache Reality Check") -> str:
+    ttl = crc["human_ttl_turns"]
+    return dedent(
+        f"""
+        {heading}
+
+        _Rate card: `{crc["rate_card_label"]}` · Zero extra API calls · TTL expiry interval: every {ttl} turns ({crc["human_ttl_resets"]} TTL resets, {crc["churn_resets"]} schema-churn resets)_
+
+        | Scenario | Projected Cost (USD) | vs. Uncached | Output Tokens % of Bill |
+        | --- | ---: | ---: | ---: |
+        | 1. Uncached baseline | ${crc["uncached_usd"]:.4f} | — | {crc["uncached_output_share_pct"]:.1f}% |
+        | 2. Ideal warm cache (0 TTL misses) | **${crc["warm_usd"]:.4f}** | -{crc["warm_savings_pct"]:.1f}% | **{crc["warm_output_share_pct"]:.1f}%** |
+        | 3. Human-in-the-loop (TTL reset every {ttl} turns) | ${crc["human_usd"]:.4f} | -{crc["human_savings_pct"]:.1f}% | {crc["human_output_share_pct"]:.1f}% |
+        """
+    ).strip()
+
+
+def _cache_reality_html(
+    crc: dict[str, Any],
+    *,
+    heading: str = "💰 Cache Reality Check (Zero-Cost Rate-Card Projection)",
+) -> str:
+    ttl = crc["human_ttl_turns"]
+    label = escape(str(crc["rate_card_label"]))
+    return f"""
+    <div class="panel">
+      <h2 style="margin-top:0;margin-bottom:4px;font-size:1rem;">{escape(heading)}</h2>
+      <p style="margin:0 0 12px;font-size:0.82rem;color:var(--muted);">
+        Rate card: <strong>{label}</strong> · Zero extra API calls · Human-in-the-loop TTL expiry every {ttl} turns ({crc['human_ttl_resets']} TTL resets, {crc['churn_resets']} schema-churn resets)
+      </p>
+      <table style="width:100%;border-collapse:collapse;font-size:0.84rem;">
+        <thead>
+          <tr style="border-bottom:1px solid var(--border);color:var(--muted);text-align:left;">
+            <th style="padding:6px 8px;">Scenario</th>
+            <th style="padding:6px 8px;text-align:right;">Projected Cost (USD)</th>
+            <th style="padding:6px 8px;text-align:right;">vs. Uncached</th>
+            <th style="padding:6px 8px;text-align:right;">Output % of Bill</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr style="border-bottom:1px solid rgba(48,54,61,0.5);">
+            <td style="padding:6px 8px;">1. Uncached baseline</td>
+            <td style="padding:6px 8px;text-align:right;font-variant-numeric:tabular-nums;">${crc['uncached_usd']:.4f}</td>
+            <td style="padding:6px 8px;text-align:right;color:var(--muted);">—</td>
+            <td style="padding:6px 8px;text-align:right;">{crc['uncached_output_share_pct']:.1f}%</td>
+          </tr>
+          <tr style="border-bottom:1px solid rgba(48,54,61,0.5);">
+            <td style="padding:6px 8px;"><strong>2. Ideal warm cache (machine-speed, 0 TTL misses)</strong></td>
+            <td style="padding:6px 8px;text-align:right;font-variant-numeric:tabular-nums;"><strong>${crc['warm_usd']:.4f}</strong></td>
+            <td style="padding:6px 8px;text-align:right;color:var(--good);">-{crc['warm_savings_pct']:.1f}%</td>
+            <td style="padding:6px 8px;text-align:right;"><strong>{crc['warm_output_share_pct']:.1f}%</strong></td>
+          </tr>
+          <tr>
+            <td style="padding:6px 8px;">3. Human-in-the-loop cache (re-write every {ttl} turns)</td>
+            <td style="padding:6px 8px;text-align:right;font-variant-numeric:tabular-nums;">${crc['human_usd']:.4f}</td>
+            <td style="padding:6px 8px;text-align:right;color:var(--accent);">-{crc['human_savings_pct']:.1f}%</td>
+            <td style="padding:6px 8px;text-align:right;">{crc['human_output_share_pct']:.1f}%</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>"""
+
+
+def _build_harness_summary(sheet: DynoRunSheet, latency: dict[str, float], crc: dict[str, Any]) -> dict[str, Any]:
+    """Canonical additive summary block for external dyno-reports ingestion."""
+    turns = sheet.turns
+    first_drift = _first_drift_turn(sheet)
+    failed_turn = next((t for t in turns if not t.invariant_intact), None)
+    return {
+        "schema_version": "0.7.0",
+        "run_mode": run_mode_label(sheet),
+        "run_mode_badge": run_mode_badge(sheet),
+        "track": str(sheet.metadata.get("track", "sql")),
+        "provider": sheet.provider,
+        "model": sheet.model,
+        "tag": sheet.metadata.get("tag"),
+        "turns_completed": len(turns),
+        "total_turns": sheet.total_turns,
+        "drift_detected": first_drift is not None,
+        "first_drift_turn": first_drift,
+        "failure_reason": (failed_turn.notes if failed_turn is not None else None),
+        "polyscore": int(sheet.polyscore or 0),
+        "structural_torque": int(sheet.structural_torque or 0),
+        "thermal_grade": str(sheet.thermal_grade or "F"),
+        "total_input_tokens": sum(t.input_tokens for t in turns),
+        "total_output_tokens": sum(t.output_tokens for t in turns),
+        "total_cached_input_tokens": sum(t.cached_input_tokens for t in turns),
+        "total_cache_creation_input_tokens": sum(getattr(t, "cache_creation_input_tokens", 0) for t in turns),
+        "total_cost_usd": round(turns[-1].cumulative_cost_usd if turns else 0.0, 6),
+        "latency": latency,
+        "cache_reality_check": crc,
+    }
+
+
 def finalize_polyscore(sheet: DynoRunSheet) -> None:
     sheet.scoring_version = SCORING_VERSION_V2
     sheet.metadata["scoring_version"] = SCORING_VERSION_V2
@@ -660,6 +971,11 @@ def finalize_polyscore(sheet: DynoRunSheet) -> None:
         sheet.thermal_grade,
         thermal_multiplier_override=effective_mult,
     )
+    latency_stats = compute_latency_stats(sheet.turns)
+    crc = compute_cache_reality_check(sheet)
+    sheet.metadata["latency_summary"] = latency_stats
+    sheet.metadata["cache_reality_check"] = crc
+    sheet.metadata["summary"] = _build_harness_summary(sheet, latency_stats, crc)
     sheet.run_integrity_sha256 = compute_run_integrity_sha256(sheet)
 
 
@@ -862,8 +1178,15 @@ def _sheet_summary_row(label: str, sheet: DynoRunSheet) -> dict[str, str]:
     total_retries, total_cascading, total_recovery_tokens, clean_recoveries, turns_with_failures, first_drop = _recovery_totals(sheet)
     base_tokens = max(1, (total_in + total_out) - total_recovery_tokens)
     overhead_pct = (total_recovery_tokens / base_tokens) * 100.0 if total_recovery_tokens > 0 else 0.0
+    lat = compute_latency_stats(turns)
+    total_tok = total_in + total_out
+    crc_row = compute_cache_reality_check(sheet)
+    warm_usd = float(crc_row.get("warm_usd", 0.0))
+    warm_out_share = float(crc_row.get("warm_output_share_pct", 0.0))
+    tok_share = _out_share_of_tokens(total_out, total_tok)
     return {
         "label": label,
+        "run_mode_badge": run_mode_badge(sheet),
         "track": track,
         "tag": tag,
         "payload_transform": pt_summary,
@@ -894,10 +1217,18 @@ def _sheet_summary_row(label: str, sheet: DynoRunSheet) -> dict[str, str]:
         ),
         "schema_churn_cost_penalty_usd": str(sheet.metadata.get("schema_churn_cost_penalty_usd", 0.0)),
         "output_tokens": f"{total_out:,}",
+        "output_tokens_detail": _fmt_markdown_output_tokens_detail(
+            total_out, total_tok, warm_out_share, warm_usd
+        ),
+        "output_token_share_pct": f"{tok_share:.1f}%",
+        "warm_output_share_pct": f"{warm_out_share:.1f}%",
         "final_cost": f"${turns[-1].cumulative_cost_usd:.4f}" if turns else "$0.0000",
         "thermal_efficiency": f"{avg_eff:.4f}",
         "token_multiplier": f"{avg_mult:.1f}x",
         "thermal_bloat_turns": str(bloat_turns),
+        "total_wall_time": _fmt_wall_time(lat["total_wall_ms"]),
+        "median_latency": f"{lat['median_latency_ms']:,.1f} ms",
+        "p95_latency": f"{lat['p95_latency_ms']:,.1f} ms",
     }
 
 
@@ -975,6 +1306,7 @@ def _kpi_block_markdown(row: dict[str, str]) -> str:
 
         ### KPI summary — {row["label"]}
 
+        - **Run mode:** **`{row["run_mode_badge"]}`**
         - **Model:** `{row["model"]}`
         - **Eddy-Current load:** `{row["load"]}`
         - **Invariant mode:** `{row["invariant_mode"]}`
@@ -989,6 +1321,9 @@ def _kpi_block_markdown(row: dict[str, str]) -> str:
         - **Total input tokens:** {row["input_tokens"]}
         - **Cached input tokens:** {row["cached_input_tokens"]}
         - **Total output tokens:** {row["output_tokens"]}
+        - **Total wall time:** {row["total_wall_time"]}
+        - **Median turn latency:** {row["median_latency"]}
+        - **P95 turn latency:** {row["p95_latency"]}
         - **Final cost (USD):** {row["final_cost"]}
         - **Avg thermal efficiency:** {row["thermal_efficiency"]}
         - **Avg token multiplier:** {row["token_multiplier"]}
@@ -1027,6 +1362,7 @@ def export_markdown_report(
     results_dir: str | Path = "results",
     *,
     compare_sheet: DynoRunSheet | None = None,
+    cache_ttl_turns: int | None = None,
 ) -> Path:
     """Export GitHub-flavored Markdown dyno report for one run (optional head-to-head compare)."""
     out_root = Path(results_dir)
@@ -1041,15 +1377,17 @@ def export_markdown_report(
 
     row = _sheet_summary_row("Run", sheet)
     sparkline = _ascii_token_curve([t.input_tokens for t in sheet.turns])
+    mode_badge = run_mode_badge(sheet)
     title = (
         "# Polycracker Dyno — Head-to-Head Report"
         if compare_sheet is not None
-        else "# Polycracker Dyno — Run Report"
+        else f"# Polycracker Dyno — Run Report [{mode_badge}]"
     )
 
     sections = [
         title,
         "",
+        f"**Execution Mode:** **`{mode_badge}`**  ",
         f"Generated: `{datetime.now(timezone.utc).isoformat()}`  ",
         f"Run window: `{sheet.started_at}` → `{sheet.finished_at or 'n/a'}`",
         "",
@@ -1068,9 +1406,29 @@ def export_markdown_report(
         "## Turn telemetry",
         "",
         _telemetry_table_markdown(sheet),
-        "",
-        _autopsy_markdown(sheet),
     ]
+    has_breakdown = any(
+        (getattr(t, "schema_tokens", 0) or getattr(t, "tool_return_tokens", 0) or getattr(t, "history_tokens", 0))
+        for t in sheet.turns
+    )
+    if has_breakdown:
+        tot_schema = sum(getattr(t, "schema_tokens", 0) for t in sheet.turns)
+        tot_tool = sum(getattr(t, "tool_return_tokens", 0) for t in sheet.turns)
+        tot_hist = sum(getattr(t, "history_tokens", 0) for t in sheet.turns)
+        tot_out = sum(t.output_tokens for t in sheet.turns)
+        sections.extend(
+            [
+                "",
+                "### Token Source Breakdown (Cumulative)",
+                "",
+                f"- **Schema / Tools:** {tot_schema:,} · **Tool Returns:** {tot_tool:,} · **Conversation History:** {tot_hist:,} · **Output Tokens:** {tot_out:,}",
+                "- _Note: Component shares are client-side estimates reconciled to provider-reported `input_tokens` (and scaled proportionally when an external proxy compresses payloads in transit)._",
+            ]
+        )
+
+    crc_primary = compute_cache_reality_check(sheet, human_ttl_turns=cache_ttl_turns)
+    sections.extend(["", _cache_reality_markdown(crc_primary)])
+    sections.extend(["", _autopsy_markdown(sheet)])
 
     if compare_sheet is not None:
         label_a = str(sheet.metadata.get("tag") or "Run A")
@@ -1080,17 +1438,21 @@ def export_markdown_report(
         curve_a = _ascii_token_curve([t.input_tokens for t in sheet.turns])
         curve_b = _ascii_token_curve([t.input_tokens for t in compare_sheet.turns])
         version_note = scoring_version_compare_banner(sheet, compare_sheet)
+        mode_note = run_mode_compare_banner(sheet, compare_sheet)
         head_sections: list[str] = [
                 "",
                 "## Head-to-head comparison",
                 "",
         ]
+        if mode_note:
+            head_sections.extend(["", f"> **{mode_note}**", ""])
         if version_note:
             head_sections.extend(["", f"> **{version_note}**", ""])
         head_sections.extend(
             [
                 f"| Metric | {label_a} | {label_b} |",
                 "| --- | --- | --- |",
+                f"| Run mode | **`{row_a['run_mode_badge']}`** | **`{row_b['run_mode_badge']}`** |",
                 f"| Track | `{row_a['track']}` | `{row_b['track']}` |",
                 f"| Model | `{row_a['model']}` | `{row_b['model']}` |",
                 f"| Payload transform | `{row_a['payload_transform']}` | `{row_b['payload_transform']}` |",
@@ -1107,7 +1469,12 @@ def export_markdown_report(
                 f"| Cascading regressions | {row_a['cascading_regressions']} | {row_b['cascading_regressions']} |",
                 f"| Recovery overhead | {row_a['recovery_tokens']} | {row_b['recovery_tokens']} |",
                 f"| Input tokens | {row_a['input_tokens']} | {row_b['input_tokens']} |",
-                f"| Output tokens | {row_a['output_tokens']} | {row_b['output_tokens']} |",
+                f"| Output tokens | {row_a['output_tokens_detail']} | {row_b['output_tokens_detail']} |",
+                f"| Output token share (of in+out) | {row_a['output_token_share_pct']} | {row_b['output_token_share_pct']} |",
+                f"| Warm-cache output cost share | {row_a['warm_output_share_pct']} | {row_b['warm_output_share_pct']} |",
+                f"| Total wall time | {row_a['total_wall_time']} | {row_b['total_wall_time']} |",
+                f"| Median turn latency | {row_a['median_latency']} | {row_b['median_latency']} |",
+                f"| P95 turn latency | {row_a['p95_latency']} | {row_b['p95_latency']} |",
                 f"| BSFC (in/out) | {row_a['token_multiplier']} | {row_b['token_multiplier']} |",
                 f"| Final cost | {row_a['final_cost']} | {row_b['final_cost']} |",
                 "",
@@ -1115,6 +1482,30 @@ def export_markdown_report(
                 f"A ({label_a}): {curve_a}",
                 f"B ({label_b}): {curve_b}",
                 "```",
+            ]
+        )
+        crc_b = compute_cache_reality_check(compare_sheet, human_ttl_turns=cache_ttl_turns)
+        try:
+            out_a_n = int(str(row_a["output_tokens"]).replace(",", ""))
+            out_b_n = int(str(row_b["output_tokens"]).replace(",", ""))
+        except ValueError:
+            out_a_n = out_b_n = 0
+        out_delta_n = out_b_n - out_a_n
+        out_pct_note = ""
+        if out_a_n > 0:
+            out_pct_note = f" ({(out_delta_n / out_a_n) * 100.0:+.1f}%)"
+        elif out_b_n > 0:
+            out_pct_note = " (+100.0%)"
+        head_sections.extend(
+            [
+                "",
+                f"> **Stock vs Tuned output token delta (B vs A):** {out_delta_n:+,} tokens{out_pct_note}",
+            ]
+        )
+        head_sections.extend(
+            [
+                "",
+                _cache_reality_markdown(crc_b, heading=f"### Cache Reality Check — {label_b}"),
             ]
         )
         sections.extend(head_sections)
@@ -1128,12 +1519,15 @@ def export_markdown_report_from_paths(
     sheet_a_path: str | Path,
     sheet_b_path: str | Path,
     results_dir: str | Path = "results",
+    *,
+    cache_ttl_turns: int | None = None,
 ) -> Path:
     """Compare two dyno sheet JSON files in a Markdown report."""
     return export_markdown_report(
         load_dyno_sheet(sheet_a_path),
         results_dir,
         compare_sheet=load_dyno_sheet(sheet_b_path),
+        cache_ttl_turns=cache_ttl_turns,
     )
 
 
@@ -1203,6 +1597,8 @@ def render_summary(sheet: DynoRunSheet, console: Console | None = None) -> None:
             f"{pt_stats.get('reduction_pct', 0.0):.1f}% saved ({pt_stats.get('transformed_chars', 0):,}/{pt_stats.get('raw_chars', 0):,} chars)",
         )
     summary.add_row("Eddy-Current load", str(load_stage))
+    lat = compute_latency_stats(turns)
+    summary.add_row("Run mode", run_mode_badge(sheet))
     summary.add_row("Provider / Model", f"{sheet.provider} / {sheet.model}")
     summary.add_row("Turns completed", str(len(turns)))
     summary.add_row("Effective yield (out/in)", f"{yield_ratio:.1%}")
@@ -1220,7 +1616,9 @@ def render_summary(sheet: DynoRunSheet, console: Console | None = None) -> None:
     summary.add_row("Total input tokens", f"{total_input:,}")
     summary.add_row("Cached input tokens", f"{total_cached:,}")
     summary.add_row("Total output tokens", f"{total_output:,}")
-    summary.add_row("Total latency (ms)", f"{total_latency:,.1f}")
+    summary.add_row("Total wall time", _fmt_wall_time(lat["total_wall_ms"]))
+    summary.add_row("Median turn latency", f"{lat['median_latency_ms']:,.1f} ms")
+    summary.add_row("P95 turn latency", f"{lat['p95_latency_ms']:,.1f} ms")
     summary.add_row("Final cumulative cost (USD)", f"${final_cost:.4f}")
 
     invariant_mode = str(sheet.metadata.get("invariant_mode", "baseline"))
@@ -1389,11 +1787,21 @@ def _cumulative_torque_series(sheet: DynoRunSheet) -> list[int]:
 def export_html_dyno_chart(
     sheet: DynoRunSheet,
     results_dir: str | Path = "results",
+    *,
+    cache_ttl_turns: int | None = None,
 ) -> Path:
-    """Self-contained dark-mode HTML dashboard with dual Chart.js dyno plots."""
+    """Self-contained dark-mode HTML dashboard with Chart.js dyno plots."""
     turns = sheet.turns
     labels = [str(t.turn) for t in turns]
     input_tokens = [t.input_tokens for t in turns]
+    output_tokens_series = [t.output_tokens for t in turns]
+    schema_tokens_series = [getattr(t, "schema_tokens", 0) for t in turns]
+    tool_return_tokens_series = [getattr(t, "tool_return_tokens", 0) for t in turns]
+    history_tokens_series = [getattr(t, "history_tokens", 0) for t in turns]
+    has_source_breakdown = any(
+        (s > 0 or tr > 0 or h > 0)
+        for s, tr, h in zip(schema_tokens_series, tool_return_tokens_series, history_tokens_series)
+    )
     recovery_tokens_series = [t.recovery_tokens for t in turns]
     repair_attempts_series = [t.repair_attempts for t in turns]
     cascading_series = [t.cascading_regressions for t in turns]
@@ -1416,6 +1824,11 @@ def export_html_dyno_chart(
     )
 
     drift_turn = _first_drift_turn(sheet)
+    lat_stats = compute_latency_stats(turns)
+    mode_badge = run_mode_badge(sheet)
+    mode_badge_cls = "mode-badge sim" if mode_badge == "SIMULATED" else "mode-badge live"
+    crc = compute_cache_reality_check(sheet, human_ttl_turns=cache_ttl_turns)
+    crc_panel_html = _cache_reality_html(crc)
     total_input = sum(t.input_tokens for t in turns)
     total_output = sum(t.output_tokens for t in turns)
     intact = sum(1 for t in turns if t.invariant_intact)
@@ -1611,11 +2024,45 @@ def export_html_dyno_chart(
       font-size: 0.95rem;
     }}
     .cta a {{ color: #58a6ff; }}
+    .mode-badge {{
+      display: inline-block;
+      vertical-align: middle;
+      margin-left: 10px;
+      padding: 3px 10px;
+      border-radius: 999px;
+      font-size: 0.74rem;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+    }}
+    .mode-badge.sim {{
+      background: rgba(240, 136, 62, 0.18);
+      border: 1px solid rgba(240, 136, 62, 0.55);
+      color: #f0883e;
+    }}
+    .mode-badge.live {{
+      background: rgba(63, 185, 80, 0.18);
+      border: 1px solid rgba(63, 185, 80, 0.55);
+      color: #3fb950;
+    }}
+    .chart-footnote {{
+      margin: 10px 0 0;
+      font-size: 0.76rem;
+      color: var(--muted);
+      font-style: italic;
+    }}
+    .crc-meta {{ margin: 0 0 10px; font-size: 0.82rem; color: var(--muted); }}
+    .crc-note {{ margin: 8px 0 0; font-size: 0.78rem; color: var(--muted); }}
+    .crc-table {{ width: 100%; border-collapse: collapse; font-size: 0.84rem; }}
+    .crc-table th, .crc-table td {{ padding: 7px 10px; border-bottom: 1px solid #21262d; text-align: left; }}
+    .crc-table th {{ color: var(--muted); font-size: 0.74rem; text-transform: uppercase; letter-spacing: 0.04em; }}
+    .crc-table .num {{ text-align: right; font-variant-numeric: tabular-nums; }}
+    .crc-table .crc-warn td {{ background: rgba(240, 136, 62, 0.08); }}
   </style>
 </head>
 <body>
   <div class="wrap">
-    <h1>🏎️ Polycracker Dyno Chart</h1>
+    <h1>🏎️ Polycracker Dyno Chart <span class="{mode_badge_cls}">{escape(mode_badge)}</span></h1>
     <p class="sub">Run {sheet.started_at} → {sheet.finished_at or "in progress"} · profile {sheet.metadata.get("profile", "n/a")}</p>
     <div class="kpis">
       <div class="kpi hero">
@@ -1642,6 +2089,9 @@ def export_html_dyno_chart(
       <div class="kpi"><label>Net Diff (Cumulative)</label><strong>+{out_eff['total_lines_added']:,} / -{out_eff['total_lines_removed']:,} ({out_eff['total_net_diff_lines']:,} lines · {out_eff['avg_net_diff_lines']:.1f}/turn)</strong></div>
       <div class="kpi"><label>Collateral Churn (Excess Edit Dist)</label><strong>{out_eff['total_collateral_churn_chars']:,} chars ({out_eff['avg_collateral_churn_chars']:,.1f}/turn · Peak {peak_churn_label})</strong></div>
       <div class="kpi"><label>Total Tokens (in+out)</label><strong>{total_input + total_output:,}</strong></div>
+      <div class="kpi"><label>Total Wall Time</label><strong>{_fmt_wall_time(lat_stats['total_wall_ms'])}</strong></div>
+      <div class="kpi"><label>Median Turn Latency</label><strong>{lat_stats['median_latency_ms']:,.1f} ms</strong></div>
+      <div class="kpi"><label>P95 Turn Latency</label><strong>{lat_stats['p95_latency_ms']:,.1f} ms</strong></div>
       <div class="kpi"><label>Total Cost</label><strong>${final_cost:.4f}</strong></div>
       <div class="kpi"><label>Invariant Pass Rate</label><strong>{pass_rate}</strong></div>
     </div>
@@ -1655,6 +2105,13 @@ def export_html_dyno_chart(
       <p style="margin:0 0 12px;font-size:0.82rem;color:var(--muted);">Left Y: Input Tokens &amp; Self-Repair Recovery Tokens · Right Y: Cumulative API Cost (USD)</p>
       <canvas id="dynoTokenPlot"></canvas>
     </div>
+    <div class="panel">
+      <h2 style="margin-top:0;margin-bottom:4px;font-size:1rem;">🧩 Token Source Breakdown (Per Turn)</h2>
+      <p style="margin:0 0 12px;font-size:0.82rem;color:var(--muted);">Stacked token composition per turn: Schema / Tools, Tool Returns, Conversation History, and Output Tokens</p>
+      {"<canvas id=\"dynoSourcePlot\"></canvas>" if has_source_breakdown else "<p style=\"margin:0;font-size:0.84rem;color:var(--muted);\">Token source breakdown not recorded on this legacy run sheet (pre-0.7.0).</p>"}
+      <p class="chart-footnote">Note: Component shares are client-side estimates reconciled to provider-reported input_tokens (and scaled proportionally when an external proxy compresses payloads in transit).</p>
+    </div>
+    {crc_panel_html}
     <div class="panel">
       <h2 style="margin-top:0;font-size:1rem;">Black Box Autopsy</h2>
       <div class="autopsy-noise">{noise_html or "No adversarial context captured."}</div>
@@ -1916,6 +2373,78 @@ def export_html_dyno_chart(
         }},
       }},
     }});
+
+    const sourceCtx = document.getElementById('dynoSourcePlot');
+    if (sourceCtx) {{
+      const schemaTokens = {_js_json(schema_tokens_series)};
+      const toolReturnTokens = {_js_json(tool_return_tokens_series)};
+      const historyTokens = {_js_json(history_tokens_series)};
+      const outputTokens = {_js_json(output_tokens_series)};
+      new Chart(sourceCtx, {{
+        plugins: [driftCliffPlugin],
+        type: 'line',
+        data: {{
+          labels,
+          datasets: [
+            {{
+              label: 'Schema / Tools',
+              data: schemaTokens,
+              borderColor: '#58a6ff',
+              backgroundColor: 'rgba(88,166,255,0.45)',
+              fill: true,
+              stack: 'tokens',
+              tension: 0.2,
+            }},
+            {{
+              label: 'Tool Returns',
+              data: toolReturnTokens,
+              borderColor: '#f0883e',
+              backgroundColor: 'rgba(240,136,62,0.45)',
+              fill: true,
+              stack: 'tokens',
+              tension: 0.2,
+            }},
+            {{
+              label: 'Conversation History',
+              data: historyTokens,
+              borderColor: '#d2a8ff',
+              backgroundColor: 'rgba(210,168,255,0.45)',
+              fill: true,
+              stack: 'tokens',
+              tension: 0.2,
+            }},
+            {{
+              label: 'Output Tokens',
+              data: outputTokens,
+              borderColor: '#3fb950',
+              backgroundColor: 'rgba(63,185,80,0.45)',
+              fill: true,
+              stack: 'tokens',
+              tension: 0.2,
+            }},
+          ],
+        }},
+        options: {{
+          responsive: true,
+          interaction: {{ mode: 'index', intersect: false }},
+          plugins: {{ legend: {{ labels: {{ color: '#e6edf3' }} }} }},
+          scales: {{
+            x: {{
+              ticks: {{ color: '#8b949e' }},
+              grid: {{ color: '#21262d' }},
+              title: {{ display: true, text: 'Turn', color: '#8b949e' }},
+            }},
+            y: {{
+              stacked: true,
+              min: 0,
+              ticks: {{ color: '#8b949e' }},
+              grid: {{ color: '#21262d' }},
+              title: {{ display: true, text: 'Tokens / Turn', color: '#8b949e' }},
+            }},
+          }},
+        }},
+      }});
+    }}
   </script>
 </body>
 </html>"""
@@ -1947,6 +2476,8 @@ def _extract_sheet_chart_metrics(sheet: DynoRunSheet) -> dict[str, Any]:
     total_cache_creation = sum(getattr(t, "cache_creation_input_tokens", 0) for t in turns)
     total_uncached = sum(getattr(t, "uncached_input_tokens", 0) for t in turns)
     total_latency_ms = sum(t.latency_ms for t in turns)
+    lat_stats = compute_latency_stats(turns)
+    mode_badge = run_mode_badge(sheet)
     intact = sum(1 for t in turns if t.invariant_intact)
     final_cost = turns[-1].cumulative_cost_usd if turns else 0.0
     pass_rate = f"{intact}/{len(turns)}" if turns else "0/0"
@@ -2020,6 +2551,10 @@ def _extract_sheet_chart_metrics(sheet: DynoRunSheet) -> dict[str, Any]:
         f"Track {track.upper()} · Torque {torque} · Thermal {grade} ({thermal_mult:.2f}x) · "
         f"Load {load_stage} · Mode {invariant_mode}"
     )
+    total_tok = total_input + total_output
+    crc_row = compute_cache_reality_check(sheet)
+    warm_usd = float(crc_row.get("warm_usd", 0.0))
+    warm_out_share = float(crc_row.get("warm_output_share_pct", 0.0))
 
     return {
         "turns": turns,
@@ -2033,6 +2568,9 @@ def _extract_sheet_chart_metrics(sheet: DynoRunSheet) -> dict[str, Any]:
         "drift_turn": drift_turn,
         "total_input": total_input,
         "total_output": total_output,
+        "out_token_share_pct": _out_share_of_tokens(total_output, total_tok),
+        "warm_output_share_pct": warm_out_share,
+        "warm_usd": warm_usd,
         "total_cached": total_cached,
         "total_cache_creation": total_cache_creation,
         "total_uncached": total_uncached,
@@ -2040,6 +2578,10 @@ def _extract_sheet_chart_metrics(sheet: DynoRunSheet) -> dict[str, Any]:
         "schema_churn_cost_penalty_usd": schema_churn_cost_penalty,
         "total_tokens": total_input + total_output,
         "total_latency_ms": total_latency_ms,
+        "total_wall_ms": lat_stats["total_wall_ms"],
+        "median_latency_ms": lat_stats["median_latency_ms"],
+        "p95_latency_ms": lat_stats["p95_latency_ms"],
+        "run_mode_badge": mode_badge,
         "intact": intact,
         "turn_count": len(turns),
         "pass_rate": pass_rate,
@@ -2098,7 +2640,37 @@ def _fmt_pct_delta(val_a: float, val_b: float) -> str:
     if val_a > 0:
         pct = ((val_b - val_a) / val_a) * 100.0
         return f" ({pct:+.1f}%)"
+    if val_b > 0:
+        return " (+100.0%)"
     return ""
+
+
+def _out_share_of_tokens(output_tokens: int, total_tokens: int) -> float:
+    if total_tokens <= 0:
+        return 0.0
+    return (max(0, int(output_tokens)) / total_tokens) * 100.0
+
+
+def _fmt_compare_output_tokens_cell(metrics: dict[str, Any]) -> str:
+    """Human-readable output token count with token-mix and warm-cache cost shares."""
+    out_n = int(metrics.get("total_output", 0))
+    tok_share = float(metrics.get("out_token_share_pct", 0.0))
+    warm_share = float(metrics.get("warm_output_share_pct", 0.0))
+    warm_usd = float(metrics.get("warm_usd", 0.0))
+    if out_n <= 0 and warm_usd <= 0:
+        return f"{out_n:,} (0.0% tok · warm-cost n/a)"
+    if warm_usd <= 0:
+        return f"{out_n:,} ({tok_share:.1f}% tok · warm-cost n/a)"
+    return f"{out_n:,} ({tok_share:.1f}% tok · {warm_share:.1f}% warm-cost)"
+
+
+def _fmt_markdown_output_tokens_detail(total_out: int, total_tok: int, warm_share_pct: float, warm_usd: float) -> str:
+    tok_share = _out_share_of_tokens(total_out, total_tok)
+    if total_out <= 0 and warm_usd <= 0:
+        return f"{total_out:,} (0.0% tok · warm-cost n/a)"
+    if warm_usd <= 0:
+        return f"{total_out:,} ({tok_share:.1f}% tok · warm-cost n/a)"
+    return f"{total_out:,} ({tok_share:.1f}% tok · {warm_share_pct:.1f}% warm-cost)"
 
 
 def _turn_status_badge(row: TurnRecord | None) -> str:
@@ -2252,6 +2824,9 @@ def _single_run_fuel_summary_tbody(m: dict[str, Any]) -> str:
         ("Peak BSFC (In/Out)", f"{m['peak_bsfc']:.1f}x"),
         ("Effective Yield (Out/In)", f"{m['yield_ratio']:.1%}"),
         ("Thermal Bloat Turns", str(m["bloat_turns"])),
+        ("Total Wall Time", _fmt_wall_time(m["total_wall_ms"])),
+        ("Median Turn Latency", f"{m['median_latency_ms']:,.1f} ms"),
+        ("P95 Turn Latency", f"{m['p95_latency_ms']:,.1f} ms"),
         ("Total Latency (ms)", f"{m['total_latency_ms']:,.1f}"),
         ("Final Cost (USD)", f"${m['final_cost']:.4f}"),
     ]
@@ -2265,6 +2840,8 @@ def export_html_compare_chart(
     sheet_a: DynoRunSheet,
     sheet_b: DynoRunSheet,
     results_dir: str | Path = "results",
+    *,
+    cache_ttl_turns: int | None = None,
 ) -> Path:
     """Export a dark-mode Chart.js HTML comparison dashboard (stacked per-run charts) for two runs."""
     out_root = Path(results_dir)
@@ -2335,6 +2912,11 @@ def export_html_compare_chart(
     )
     hash_warn_html = ""
     warn_bits: list[str] = []
+    mode_warn_html = ""
+    mode_banner = run_mode_compare_banner(sheet_a, sheet_b)
+    if mode_banner:
+        mode_warn_html = f'<div class="mode-warn">{escape(mode_banner)}</div>'
+
     version_banner = scoring_version_compare_banner(sheet_a, sheet_b)
     if version_banner:
         warn_bits.append(version_banner)
@@ -2559,6 +3141,21 @@ def export_html_compare_chart(
     )
 
     tok_delta = m_b["total_tokens"] - m_a["total_tokens"]
+    out_delta = m_b["total_output"] - m_a["total_output"]
+    warm_out_share_delta = m_b["warm_output_share_pct"] - m_a["warm_output_share_pct"]
+    kpi_cards.append(
+        _compare_kpi_card(
+            "Output Tokens",
+            _fmt_compare_output_tokens_cell(m_a),
+            _fmt_compare_output_tokens_cell(m_b),
+            _delta_pill(
+                out_delta,
+                f"Δ {out_delta:+,}{_fmt_pct_delta(m_a['total_output'], m_b['total_output'])}"
+                f" · warm-cost out {warm_out_share_delta:+.1f} pp",
+                higher_is_better=False,
+            ),
+        )
+    )
     kpi_cards.append(
         _compare_kpi_card(
             "Total Tokens (In+Out)",
@@ -2593,6 +3190,46 @@ def export_html_compare_chart(
             f"{m_a['pass_rate']} ({m_a['pass_rate_pct']:.1f}%)",
             f"{m_b['pass_rate']} ({m_b['pass_rate_pct']:.1f}%)",
             _delta_pill(pass_delta, f"Δ {pass_delta:+.1f}%", higher_is_better=True),
+        )
+    )
+
+    med_lat_delta = m_b["median_latency_ms"] - m_a["median_latency_ms"]
+    p95_lat_delta = m_b["p95_latency_ms"] - m_a["p95_latency_ms"]
+    wall_delta = m_b["total_wall_ms"] - m_a["total_wall_ms"]
+    kpi_cards.append(
+        _compare_kpi_card(
+            "Median Turn Latency",
+            f"{m_a['median_latency_ms']:,.1f} ms",
+            f"{m_b['median_latency_ms']:,.1f} ms",
+            _delta_pill(
+                med_lat_delta,
+                f"{med_lat_delta:+,.1f} ms{_fmt_pct_delta(m_a['median_latency_ms'], m_b['median_latency_ms'])}",
+                higher_is_better=False,
+            ),
+        )
+    )
+    kpi_cards.append(
+        _compare_kpi_card(
+            "P95 Turn Latency",
+            f"{m_a['p95_latency_ms']:,.1f} ms",
+            f"{m_b['p95_latency_ms']:,.1f} ms",
+            _delta_pill(
+                p95_lat_delta,
+                f"{p95_lat_delta:+,.1f} ms{_fmt_pct_delta(m_a['p95_latency_ms'], m_b['p95_latency_ms'])}",
+                higher_is_better=False,
+            ),
+        )
+    )
+    kpi_cards.append(
+        _compare_kpi_card(
+            "Total Wall Time",
+            _fmt_wall_time(m_a["total_wall_ms"]),
+            _fmt_wall_time(m_b["total_wall_ms"]),
+            _delta_pill(
+                wall_delta,
+                f"{wall_delta:+,.1f} ms{_fmt_pct_delta(m_a['total_wall_ms'], m_b['total_wall_ms'])}",
+                higher_is_better=False,
+            ),
         )
     )
 
@@ -2646,11 +3283,12 @@ def export_html_compare_chart(
         ),
         (
             "Total Output Tokens",
-            f"{m_a['total_output']:,}",
-            f"{m_b['total_output']:,}",
+            _fmt_compare_output_tokens_cell(m_a),
+            _fmt_compare_output_tokens_cell(m_b),
             _delta_pill(
                 out_delta,
-                f"{out_delta:+,}{_fmt_pct_delta(m_a['total_output'], m_b['total_output'])}",
+                f"{out_delta:+,}{_fmt_pct_delta(m_a['total_output'], m_b['total_output'])}"
+                f" · warm-cost out {warm_out_share_delta:+.1f} pp",
                 higher_is_better=False,
             ),
         ),
@@ -2701,6 +3339,36 @@ def export_html_compare_chart(
             _delta_pill(bloat_delta, f"{bloat_delta:+d}", higher_is_better=False),
         ),
         (
+            "Total Wall Time",
+            _fmt_wall_time(m_a["total_wall_ms"]),
+            _fmt_wall_time(m_b["total_wall_ms"]),
+            _delta_pill(
+                wall_delta,
+                f"{wall_delta:+,.1f} ms{_fmt_pct_delta(m_a['total_wall_ms'], m_b['total_wall_ms'])}",
+                higher_is_better=False,
+            ),
+        ),
+        (
+            "Median Turn Latency",
+            f"{m_a['median_latency_ms']:,.1f} ms",
+            f"{m_b['median_latency_ms']:,.1f} ms",
+            _delta_pill(
+                med_lat_delta,
+                f"{med_lat_delta:+,.1f} ms{_fmt_pct_delta(m_a['median_latency_ms'], m_b['median_latency_ms'])}",
+                higher_is_better=False,
+            ),
+        ),
+        (
+            "P95 Turn Latency",
+            f"{m_a['p95_latency_ms']:,.1f} ms",
+            f"{m_b['p95_latency_ms']:,.1f} ms",
+            _delta_pill(
+                p95_lat_delta,
+                f"{p95_lat_delta:+,.1f} ms{_fmt_pct_delta(m_a['p95_latency_ms'], m_b['p95_latency_ms'])}",
+                higher_is_better=False,
+            ),
+        ),
+        (
             "Total Latency (ms)",
             f"{m_a['total_latency_ms']:,.1f}",
             f"{m_b['total_latency_ms']:,.1f}",
@@ -2738,6 +3406,14 @@ def export_html_compare_chart(
 
     autopsy_a_html = _compare_autopsy_card("a", "A", label_a, sheet_a)
     autopsy_b_html = _compare_autopsy_card("b", "B", label_b, sheet_b)
+    crc_a = compute_cache_reality_check(sheet_a, human_ttl_turns=cache_ttl_turns)
+    crc_b = compute_cache_reality_check(sheet_b, human_ttl_turns=cache_ttl_turns)
+    crc_a_html = _cache_reality_html(crc_a, heading=f"Cache Reality Check — A: {label_a}")
+    crc_b_html = _cache_reality_html(crc_b, heading=f"Cache Reality Check — B: {label_b}")
+    mode_badge_a = m_a["run_mode_badge"]
+    mode_badge_b = m_b["run_mode_badge"]
+    mode_cls_a = "mode-badge sim" if mode_badge_a == "SIMULATED" else "mode-badge live"
+    mode_cls_b = "mode-badge sim" if mode_badge_b == "SIMULATED" else "mode-badge live"
 
     esc_label_a = escape(label_a)
     esc_label_b = escape(label_b)
@@ -2858,6 +3534,44 @@ def export_html_compare_chart(
       color: #f0883e;
       font-size: 0.82rem;
     }}
+    .mode-warn {{
+      margin-top: 12px;
+      padding: 10px 14px;
+      border-radius: 6px;
+      background: rgba(255, 77, 79, 0.18);
+      border: 1px solid rgba(255, 77, 79, 0.65);
+      color: #ff7b72;
+      font-size: 0.86rem;
+      font-weight: 700;
+    }}
+    .mode-badge {{
+      display: inline-block;
+      margin-left: 6px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 0.68rem;
+      font-weight: 700;
+      letter-spacing: 0.05em;
+      text-transform: uppercase;
+      vertical-align: middle;
+    }}
+    .mode-badge.sim {{
+      background: rgba(240, 136, 62, 0.18);
+      border: 1px solid rgba(240, 136, 62, 0.55);
+      color: #f0883e;
+    }}
+    .mode-badge.live {{
+      background: rgba(63, 185, 80, 0.18);
+      border: 1px solid rgba(63, 185, 80, 0.55);
+      color: #3fb950;
+    }}
+    .crc-meta {{ margin: 0 0 8px; font-size: 0.80rem; color: var(--muted); }}
+    .crc-note {{ margin: 8px 0 0; font-size: 0.76rem; color: var(--muted); }}
+    .crc-table {{ width: 100%; border-collapse: collapse; font-size: 0.82rem; }}
+    .crc-table th, .crc-table td {{ padding: 6px 8px; border-bottom: 1px solid #21262d; text-align: left; }}
+    .crc-table th {{ color: var(--muted); font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.04em; }}
+    .crc-table .num {{ text-align: right; font-variant-numeric: tabular-nums; }}
+    .crc-table .crc-warn td {{ background: rgba(240, 136, 62, 0.08); }}
     .ab-row {{
       display: flex;
       align-items: baseline;
@@ -3041,7 +3755,7 @@ def export_html_compare_chart(
         <label>{esc_ps_a} vs {esc_ps_b} — Head-to-Head</label>
         <div class="hero-grid">
           <div class="hero-side side-a">
-            <div class="hero-label a">A: {esc_label_a}</div>
+            <div class="hero-label a">A: {esc_label_a} <span class="{mode_cls_a}">{escape(mode_badge_a)}</span></div>
             <span class="polyscore-value a">{m_a['score']} <span class="polyscore-denom">/ 1000</span></span>
             <div class="poly-sub">{esc_sub_a}</div>
             <span class="verify">{esc_badge_a}</span>
@@ -3053,13 +3767,14 @@ def export_html_compare_chart(
             {hero_resource_html}
           </div>
           <div class="hero-side side-b">
-            <div class="hero-label b">B: {esc_label_b}</div>
+            <div class="hero-label b">B: {esc_label_b} <span class="{mode_cls_b}">{escape(mode_badge_b)}</span></div>
             <span class="polyscore-value b">{m_b['score']} <span class="polyscore-denom">/ 1000</span></span>
             <div class="poly-sub">{esc_sub_b}</div>
             <span class="verify">{esc_badge_b}</span>
             <span class="verify">{esc_seal_b}</span>
           </div>
         </div>
+        {mode_warn_html}
         {hash_warn_html}
       </div>
       {kpis_html}
@@ -3201,6 +3916,14 @@ def export_html_compare_chart(
             </table>
           </div>
         </details>
+      </div>
+    </div>
+
+    <div class="panel">
+      <h2>💸 Cache Reality Check (A vs B)</h2>
+      <div class="autopsy-grid">
+        <div class="run-stack">{crc_a_html}</div>
+        <div class="run-stack">{crc_b_html}</div>
       </div>
     </div>
 
@@ -3509,9 +4232,12 @@ def export_html_compare_chart_from_paths(
     sheet_a_path: str | Path,
     sheet_b_path: str | Path,
     results_dir: str | Path = "results",
+    *,
+    cache_ttl_turns: int | None = None,
 ) -> Path:
     return export_html_compare_chart(
         load_dyno_sheet(sheet_a_path),
         load_dyno_sheet(sheet_b_path),
         results_dir=results_dir,
+        cache_ttl_turns=cache_ttl_turns,
     )

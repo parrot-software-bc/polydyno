@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "polydyno"
-version = "0.6.1"
+version = "0.7.0"
 description = "Polydyno — 50-turn SQL schema drift and Cylinder 4 MCP tool-call benchmarks (PolyScore, Eddy-Current load, tamper-evident workloads)."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -15,6 +15,7 @@ classifiers = [
     "Development Status :: 4 - Beta",
     "Environment :: Console",
     "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
@@ -39,8 +40,8 @@ dev = ["pytest>=8"]
 
 [project.urls]
 Homepage = "https://polycracker.dev"
-Repository = "https://github.com/parrot-software-bc/polycracker-dyno"
-Issues = "https://github.com/parrot-software-bc/polycracker-dyno/issues"
+Repository = "https://github.com/parrot-software-bc/polydyno"
+Issues = "https://github.com/parrot-software-bc/polydyno/issues"
 
 [tool.setuptools]
 include-package-data = true
@@ -49,6 +50,7 @@ py-modules = [
     "bundle_paths",
     "dyno_test",
     "floor_tokens",
+    "mcp_capture",
     "mcp_validator",
     "mcp_schema_churn",
     "mcp_workload",

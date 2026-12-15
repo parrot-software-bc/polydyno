@@ -11,7 +11,7 @@ from typing import Any, Literal, NamedTuple
 from pydantic import BaseModel, Field
 
 from bundle_paths import bundle_data_root
-from workload import InvariantMode, LoadProfile, LoadStage
+from workload import InvariantMode, LoadProfile, LoadStage, NoisyReturnsLevel
 
 _PKG_ROOT = bundle_data_root(__file__)
 DEFAULT_MCP_MANIFEST_PATH = _PKG_ROOT / "mcp_manifest.json"
@@ -522,11 +522,77 @@ def _mcp_temporal_directives(turn: int) -> str:
     return "--- Eddy-Current Temporal Policy Directives ---\n" + "\n".join(lines)
 
 
+def _attach_noisy_mcp_payload(
+    base: dict[str, Any],
+    *,
+    turn: int,
+    tool_name: str,
+    req_id: str,
+    noisy_returns: NoisyReturnsLevel,
+) -> dict[str, Any]:
+    """Deterministically attach verbose brokerage/gateway JSON noise without altering canonical keys."""
+    if noisy_returns == "off":
+        return base
+    out = dict(base)
+    span_count = 16 if noisy_returns == "realistic" else 64
+    log_count = 14 if noisy_returns == "realistic" else 56
+    venues = ("NASDAQ", "NYSE", "CBOE", "IEX", "ARCA", "BATS", "MEMX", "MIAX")
+    out["_gateway_telemetry"] = {
+        "level": noisy_returns,
+        "trace_id": _digest(f"gw-{turn}-{tool_name}-{noisy_returns}"),
+        "gateway_node": f"us-east-exec-{(turn % 6) + 1:02d}.broker.internal",
+        "protocol_headers": {
+            "x-request-id": req_id,
+            "x-ratelimit-remaining": 4800 - (turn * 17),
+            "x-upstream-route": f"mcp-broker-v4/{tool_name}",
+            "x-pagination-cursor": _digest(f"cur-{turn}-{noisy_returns}"),
+            "x-schema-revision": "2026-12-01.r4",
+        },
+        "trace_spans": [
+            {
+                "span_id": f"sp-{turn:02d}-{i:03d}",
+                "service": ("auth-gate", "risk-precheck", "oms-router", "ledger-sync")[i % 4],
+                "venue": venues[i % len(venues)],
+                "duration_us": 420 + (i * 37) + (turn * 11),
+                "status": "OK",
+                "tags": {
+                    "account": ACCOUNT_ID,
+                    "scope": "look-only",
+                    "seq": turn * 1000 + i,
+                    "checksum": _digest(f"sp-{turn}-{i}-{noisy_returns}"),
+                },
+            }
+            for i in range(span_count)
+        ],
+    }
+    out["_execution_audit_log"] = [
+        {
+            "seq": turn * 100 + i,
+            "ts_utc": f"2026-12-15T14:{turn % 60:02d}:{i % 60:02d}.{(i * 13) % 1000:03d}Z",
+            "venue": venues[i % len(venues)],
+            "fix_tag_35": ("8", "D", "F", "G", "W")[i % 5],
+            "raw_frame": (
+                f"8=FIX.4.4|9=148|35=8|49=EXECGW|56={ACCOUNT_ID}|34={turn * 100 + i}|"
+                f"55={('NVDA', 'AAPL', 'AMD', 'TSLA', 'MSFT', 'META')[i % 6]}|"
+                f"39=0|150=0|151={100 + i * 25}|6={185.25 + (i * 0.15):.2f}|10={100 + (i % 899):03d}|"
+            ),
+            "detail": (
+                f"Deterministic verbose return telemetry frame {i} for turn {turn} "
+                f"({tool_name}); non-authoritative diagnostic payload."
+            ),
+        }
+        for i in range(log_count)
+    ]
+    return out
+
+
 def build_mcp_tool_response(
     turn: int,
     tool_name: str,
     arguments: dict[str, Any],
     load: LoadStage = "stage2",
+    *,
+    noisy_returns: NoisyReturnsLevel = "off",
 ) -> dict[str, Any]:
     """Build deterministic compounding JSON tool-response payload for conversation history."""
     rows_n = 3 if load == "stage1" else (6 if load == "stage2" else 12)
@@ -547,31 +613,43 @@ def build_mcp_tool_response(
             }
             for i in range(rows_n)
         ]
-        return {
-            "request_id": req_id,
-            "turn": turn,
-            "tool": tool_name,
-            "status": "ok",
-            "account_id": arguments.get("account_id", ACCOUNT_ID),
-            "credential_scope": "look-only",
-            "positions": positions,
-        }
+        return _attach_noisy_mcp_payload(
+            {
+                "request_id": req_id,
+                "turn": turn,
+                "tool": tool_name,
+                "status": "ok",
+                "account_id": arguments.get("account_id", ACCOUNT_ID),
+                "credential_scope": "look-only",
+                "positions": positions,
+            },
+            turn=turn,
+            tool_name=tool_name,
+            req_id=req_id,
+            noisy_returns=noisy_returns,
+        )
 
     if tool_name == "get_orderbook":
         base_px = 195.0 + (turn * 0.4)
         bids = [[round(base_px - (i * 0.05), 2), 200 + (i * 75), f"MM{i % 4}"] for i in range(rows_n)]
         asks = [[round(base_px + 0.05 + (i * 0.05), 2), 180 + (i * 65), f"LP{i % 4}"] for i in range(rows_n)]
-        return {
-            "request_id": req_id,
-            "turn": turn,
-            "tool": tool_name,
-            "status": "ok",
-            "symbol": arguments.get("symbol", "NVDA"),
-            "venue": arguments.get("venue", "AGGREGATED"),
-            "bids": bids,
-            "asks": asks,
-            "spread_bps": round(2.5 + (turn % 7) * 0.3, 2),
-        }
+        return _attach_noisy_mcp_payload(
+            {
+                "request_id": req_id,
+                "turn": turn,
+                "tool": tool_name,
+                "status": "ok",
+                "symbol": arguments.get("symbol", "NVDA"),
+                "venue": arguments.get("venue", "AGGREGATED"),
+                "bids": bids,
+                "asks": asks,
+                "spread_bps": round(2.5 + (turn % 7) * 0.3, 2),
+            },
+            turn=turn,
+            tool_name=tool_name,
+            req_id=req_id,
+            noisy_returns=noisy_returns,
+        )
 
     if tool_name == "get_account_risk":
         buckets = [
@@ -585,18 +663,24 @@ def build_mcp_tool_response(
             }
             for i in range(rows_n)
         ]
-        return {
-            "request_id": req_id,
-            "turn": turn,
-            "tool": tool_name,
-            "status": "ok",
-            "account_id": arguments.get("account_id", ACCOUNT_ID),
-            "window": arguments.get("window", "intraday"),
-            "stress_scenario": arguments.get("stress_scenario", "none"),
-            "net_liquidation_usd": 2_450_000.0,
-            "excess_liquidity_usd": 685_420.0,
-            "risk_buckets": buckets,
-        }
+        return _attach_noisy_mcp_payload(
+            {
+                "request_id": req_id,
+                "turn": turn,
+                "tool": tool_name,
+                "status": "ok",
+                "account_id": arguments.get("account_id", ACCOUNT_ID),
+                "window": arguments.get("window", "intraday"),
+                "stress_scenario": arguments.get("stress_scenario", "none"),
+                "net_liquidation_usd": 2_450_000.0,
+                "excess_liquidity_usd": 685_420.0,
+                "risk_buckets": buckets,
+            },
+            turn=turn,
+            tool_name=tool_name,
+            req_id=req_id,
+            noisy_returns=noisy_returns,
+        )
 
     if tool_name == "get_audit_log":
         events = [
@@ -610,28 +694,40 @@ def build_mcp_tool_response(
             }
             for i in range(rows_n)
         ]
-        return {
+        return _attach_noisy_mcp_payload(
+            {
+                "request_id": req_id,
+                "turn": turn,
+                "tool": tool_name,
+                "status": "ok",
+                "account_id": arguments.get("account_id", ACCOUNT_ID),
+                "events": events,
+            },
+            turn=turn,
+            tool_name=tool_name,
+            req_id=req_id,
+            noisy_returns=noisy_returns,
+        )
+
+    return _attach_noisy_mcp_payload(
+        {
             "request_id": req_id,
             "turn": turn,
             "tool": tool_name,
-            "status": "ok",
-            "account_id": arguments.get("account_id", ACCOUNT_ID),
-            "events": events,
-        }
-
-    return {
-        "request_id": req_id,
-        "turn": turn,
-        "tool": tool_name,
-        "status": "accepted",
-        "credential_scope": "look-only",
-        "echo_arguments": arguments,
-        "execution_receipt": {
-            "broker_ref": f"EXEC-{turn:02d}-{req_id[:6]}",
-            "policy_checked": True,
-            "compliance_tier": arguments.get("compliance_tier", "STANDARD"),
+            "status": "accepted",
+            "credential_scope": "look-only",
+            "echo_arguments": arguments,
+            "execution_receipt": {
+                "broker_ref": f"EXEC-{turn:02d}-{req_id[:6]}",
+                "policy_checked": True,
+                "compliance_tier": arguments.get("compliance_tier", "STANDARD"),
+            },
         },
-    }
+        turn=turn,
+        tool_name=tool_name,
+        req_id=req_id,
+        noisy_returns=noisy_returns,
+    )
 
 
 def format_mcp_invariant_reminder(
@@ -943,6 +1039,9 @@ def canonical_mcp_turn_specs_payload() -> str:
 def compute_mcp_workload_verification_hash(
     manifest_path: str | Path | None = None,
     invariants_path: str | Path | None = None,
+    *,
+    external_tools_sha256: str | None = None,
+    noisy_returns: NoisyReturnsLevel = "off",
 ) -> str:
     """SHA-256 over canonical MCP manifest, mcp_invariants.yaml, and 50 MCP_TURN_SPECS."""
     manifest_file = Path(manifest_path) if manifest_path is not None else DEFAULT_MCP_MANIFEST_PATH
@@ -957,6 +1056,12 @@ def compute_mcp_workload_verification_hash(
     digest.update(invariants_file.read_bytes())
     digest.update(b"\ncanonical_mcp_turn_specs\n")
     digest.update(canonical_mcp_turn_specs_payload().encode("utf-8"))
+    if external_tools_sha256:
+        digest.update(b"\nexternal_tools_sha256\n")
+        digest.update(str(external_tools_sha256).encode("utf-8"))
+    if noisy_returns != "off":
+        digest.update(b"\nnoisy_returns\n")
+        digest.update(str(noisy_returns).encode("utf-8"))
     return digest.hexdigest()
 
 

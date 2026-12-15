@@ -18,6 +18,7 @@ from timeslip import (
     extract_lane_telemetry,
     find_ghost_sheet,
     format_lane_display_name,
+    _fmt_in_out_split_line,
 )
 
 
@@ -147,7 +148,8 @@ def test_solo_timeslip_html_self_contained_and_metrics(tmp_path: Path) -> None:
     assert str(bot["structural_torque"]) in html
     assert bot["thermal_grade"] in html
     assert f"{bot['total_tokens']:,}" in html
-    assert f"{bot['input_tokens']:,} IN / {bot['output_tokens']:,} OUT" in html
+    assert _fmt_in_out_split_line(bot) in html
+    assert f"({bot['out_token_share_pct']:.1f}% of tokens)" in html
     assert "$0.4567" in html
     assert "312.5ms" in html
     assert "28.4% SAVED" in html
@@ -270,8 +272,39 @@ def test_compare_timeslip_both_lanes_and_relative_link(tmp_path: Path) -> None:
     assert data["verdict"]["winner"] == "bottom"
     assert "LANE B WINS" in html
     assert "(IN " in html and "| OUT " in html
+    assert "OUTPUT TOKENS" in html
+    assert "IN / OUT SPLIT" in html
     assert "simulated (stock)" in html
     assert "simulated (tuned)" in html
+    top = data["top_lane"]
+    bot = data["bottom_lane"]
+    out_abs = bot["output_tokens"] - top["output_tokens"]
+    assert f"{out_abs:+,} /" in html
+
+
+def test_timeslip_zero_output_share_no_crash(tmp_path: Path) -> None:
+    sheet = _make_sheet(tag="zero_out", num_turns=2, output_per_turn=0, input_per_turn=1200)
+    lane = extract_lane_telemetry(sheet)
+    assert lane["output_tokens"] == 0
+    assert lane["out_token_share_pct"] == 0.0
+
+    solo_html = export_timeslip_html(
+        sheet,
+        chart_filename="dyno_chart_zero_out.html",
+        results_dir=tmp_path,
+    ).read_text(encoding="utf-8")
+    assert "In: " in solo_html
+    assert "Out: 0 (0.0% of tokens)" in solo_html
+
+    sheet_b = _make_sheet(tag="tuned_out", num_turns=2, output_per_turn=50, input_per_turn=900)
+    compare_html = export_compare_timeslip_html(
+        sheet,
+        sheet_b,
+        chart_filename="dyno_compare_zero_out.html",
+        results_dir=tmp_path,
+    ).read_text(encoding="utf-8")
+    assert "OUTPUT TOKENS" in compare_html
+    assert "Out: 0 (0.0% of tokens)" in compare_html
 
 
 def test_compare_baseline_when_only_one_lane_tagged(tmp_path: Path) -> None:

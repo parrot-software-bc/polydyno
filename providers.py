@@ -12,6 +12,7 @@ import subprocess
 import time
 import urllib.error
 import urllib.request
+from dataclasses import dataclass
 from typing import Any, Callable, Literal
 
 from dotenv import load_dotenv
@@ -22,52 +23,118 @@ load_dotenv()
 ProviderName = Literal["anthropic", "openai", "gemini"]
 
 DEFAULT_MODELS: dict[ProviderName, str] = {
-    "anthropic": "claude-sonnet-4-5",
-    "openai": "gpt-4.1",
-    "gemini": "gemini-2.0-flash",
+    "anthropic": "claude-sonnet-5-5",
+    "openai": "gpt-6.2-sol",
+    "gemini": "gemini-4-hydrogen",
 }
 
-# USD per 1M tokens (input, output) — indicative 2026 list pricing for cost estimates.
-PRICING_USD_PER_MTOK: dict[str, tuple[float, float]] = {
-    # OpenAI (longest-prefix match in _pricing_for_model)
-    "gpt-6": (5.0, 20.0),
-    "gpt-5": (4.0, 16.0),
-    "gpt-4.1-mini": (0.4, 1.6),
-    "gpt-4.1": (2.0, 8.0),
-    "gpt-4o-mini": (0.15, 0.6),
-    "gpt-4o": (2.5, 10.0),
-    "o4-mini": (4.0, 16.0),
-    "o4": (12.0, 48.0),
-    "o3-mini": (3.0, 12.0),
-    "o3": (10.0, 40.0),
-    "o1-mini": (3.0, 12.0),
-    "o1": (15.0, 60.0),
-    # Anthropic
-    "claude-opus-5-5": (15.0, 75.0),
-    "claude-sonnet-5-5": (3.0, 15.0),
-    "claude-haiku-5-5": (0.8, 4.0),
-    "claude-opus-4-6": (15.0, 75.0),
-    "claude-sonnet-4-6": (3.0, 15.0),
-    "claude-haiku-4-6": (0.8, 4.0),
-    "claude-opus-4-5": (15.0, 75.0),
-    "claude-sonnet-4-5": (3.0, 15.0),
-    "claude-haiku-4-5": (0.8, 4.0),
-    "claude-3-5-sonnet-latest": (3.0, 15.0),
-    # Google Gemini (indicative)
-    "gemini-2.5-pro": (1.25, 10.0),
-    "gemini-2.5-flash": (0.15, 0.6),
-    "gemini-2.0-flash": (0.1, 0.4),
-    "gemini-1.5-pro": (1.25, 5.0),
-    "gemini-1.5-flash": (0.075, 0.3),
+# USD per 1M tokens — December 2026 published list pricing + cache multipliers (longest-prefix match).
+@dataclass(frozen=True)
+class ModelRateCard:
+    input_mtok: float
+    output_mtok: float
+    cache_read_mult: float
+    cache_write_mult: float = 1.25
+    tier_prompt_tokens: int | None = None
+    tier_input_mtok: float | None = None
+    tier_output_mtok: float | None = None
+    long_context_prompt_tokens: int | None = None
+    long_input_rate_mult: float = 1.0
+    long_output_rate_mult: float = 1.0
+
+
+_GPT6_LONG = dict(long_context_prompt_tokens=272_000, long_input_rate_mult=2.0, long_output_rate_mult=1.5)
+
+MODEL_RATE_BY_PREFIX: dict[str, ModelRateCard] = {
+    # --- Anthropic ---
+    "claude-fable-5-2": ModelRateCard(8.0, 40.0, 0.025, 1.25),
+    "claude-mythos-5-2": ModelRateCard(8.0, 40.0, 0.025, 1.25),
+    "claude-fable-5-1": ModelRateCard(10.0, 50.0, 0.025, 1.25),
+    "claude-mythos-5-1": ModelRateCard(10.0, 50.0, 0.025, 1.25),
+    "claude-opus-5-5": ModelRateCard(4.0, 20.0, 0.05, 1.25),
+    "claude-sonnet-5-5": ModelRateCard(2.0, 10.0, 0.05, 1.25),
+    "claude-haiku-5-5": ModelRateCard(
+        0.10,
+        0.50,
+        0.10,
+        1.25,
+        tier_prompt_tokens=100_000,
+        tier_input_mtok=0.50,
+        tier_output_mtok=2.50,
+    ),
+    "claude-sonnet-5": ModelRateCard(2.0, 10.0, 0.10, 1.25),
+    "claude-opus-5": ModelRateCard(5.0, 25.0, 0.10, 1.25),
+    "claude-opus-4-8": ModelRateCard(5.0, 25.0, 0.10, 1.25),
+    "claude-opus-4-7": ModelRateCard(5.0, 25.0, 0.10, 1.25),
+    "claude-opus-4-6": ModelRateCard(5.0, 25.0, 0.10, 1.25),
+    "claude-opus-4-5": ModelRateCard(5.0, 25.0, 0.10, 1.25),
+    "claude-sonnet-4-6": ModelRateCard(3.0, 15.0, 0.10, 1.25),
+    "claude-sonnet-4-5": ModelRateCard(3.0, 15.0, 0.10, 1.25),
+    "claude-haiku-4-5": ModelRateCard(1.0, 5.0, 0.10, 1.25),
+    "claude-haiku-4-6": ModelRateCard(1.0, 5.0, 0.10, 1.25),
+    "claude-3-5-sonnet-latest": ModelRateCard(3.0, 15.0, 0.10, 1.25),
+    # --- OpenAI (gpt-6* long-context cliff on totals > 272k prompt tokens) ---
+    "gpt-6.3-astra": ModelRateCard(8.0, 40.0, 0.05, 1.25, **_GPT6_LONG),
+    "gpt-6.2-astra": ModelRateCard(8.0, 40.0, 0.05, 1.25, **_GPT6_LONG),
+    "gpt-6.2-sol": ModelRateCard(2.0, 10.0, 0.05, 1.25, **_GPT6_LONG),
+    "gpt-6.1-sol": ModelRateCard(2.0, 10.0, 0.05, 1.25, **_GPT6_LONG),
+    "gpt-6.1-terra": ModelRateCard(1.0, 5.0, 0.05, 1.25, **_GPT6_LONG),
+    "gpt-6-luna": ModelRateCard(0.10, 0.50, 0.10, 1.25, **_GPT6_LONG),
+    "gpt-6-astra": ModelRateCard(10.0, 50.0, 0.10, 1.25, **_GPT6_LONG),
+    "gpt-5.3-codex": ModelRateCard(1.75, 14.0, 0.10, 1.25),
+    "gpt-6": ModelRateCard(5.0, 20.0, 0.50, 1.0, **_GPT6_LONG),
+    "gpt-5": ModelRateCard(4.0, 16.0, 0.50, 1.0),
+    "gpt-4.1-mini": ModelRateCard(0.4, 1.6, 0.50, 1.0),
+    "gpt-4.1": ModelRateCard(2.0, 8.0, 0.50, 1.0),
+    "gpt-4o-mini": ModelRateCard(0.15, 0.6, 0.50, 1.0),
+    "gpt-4o": ModelRateCard(2.5, 10.0, 0.50, 1.0),
+    "o4-mini": ModelRateCard(4.0, 16.0, 0.25, 1.0),
+    "o4": ModelRateCard(12.0, 48.0, 0.25, 1.0),
+    "o3-mini": ModelRateCard(3.0, 12.0, 0.25, 1.0),
+    "o3": ModelRateCard(10.0, 40.0, 0.10, 1.0),
+    "o1-mini": ModelRateCard(3.0, 12.0, 0.10, 1.0),
+    "o1": ModelRateCard(15.0, 60.0, 0.10, 1.0),
+    # --- Google Gemini (cache-write billing begins 2027-01-12; read multipliers only through 2026) ---
+    "gemini-4-carbon": ModelRateCard(4.0, 20.0, 0.05, 0.0),
+    "gemini-4-argon": ModelRateCard(4.0, 20.0, 0.05, 0.0),
+    "gemini-4-neon": ModelRateCard(3.0, 15.0, 0.05, 0.0),
+    "gemini-4-hydrogen": ModelRateCard(1.5, 7.50, 0.05, 0.0),
+    # gemini-3.8/3.6-flash: scheduled to rise to 1.50/7.50 on 2027-01-01 (Dec 2026 rates below).
+    "gemini-3.8-flash": ModelRateCard(0.75, 3.75, 0.10, 0.0),
+    "gemini-3.6-flash": ModelRateCard(0.75, 3.75, 0.10, 0.0),
+    "gemini-3.5-flash-lite": ModelRateCard(0.30, 2.50, 0.10, 0.0),
+    "gemini-3.1-pro": ModelRateCard(
+        2.0,
+        12.0,
+        0.10,
+        0.0,
+        tier_prompt_tokens=200_000,
+        tier_input_mtok=4.0,
+        tier_output_mtok=18.0,
+    ),
+    "gemini-3-flash": ModelRateCard(0.50, 3.00, 0.10, 0.0),
+    "gemini-2.5-pro": ModelRateCard(
+        1.25,
+        10.0,
+        0.10,
+        0.0,
+        tier_prompt_tokens=200_000,
+        tier_input_mtok=2.50,
+        tier_output_mtok=15.0,
+    ),
+    "gemini-2.5-flash-lite": ModelRateCard(0.10, 0.40, 0.10, 0.0),
+    "gemini-2.5-flash": ModelRateCard(0.30, 2.50, 0.10, 0.0),
+    "gemini-2.0-flash": ModelRateCard(0.10, 0.40, 0.10, 0.0),
+    "gemini-1.5-pro": ModelRateCard(1.25, 5.0, 0.10, 0.0),
+    "gemini-1.5-flash": ModelRateCard(0.075, 0.30, 0.10, 0.0),
 }
 
-_PROVIDER_DEFAULT_PRICING: dict[ProviderName, tuple[float, float]] = {
-    "anthropic": (3.0, 15.0),
-    "openai": (2.0, 8.0),
-    "gemini": (0.1, 0.4),
+_PROVIDER_DEFAULT_RATE: dict[ProviderName, ModelRateCard] = {
+    "anthropic": ModelRateCard(3.0, 15.0, 0.10, 1.25),
+    "openai": ModelRateCard(2.0, 8.0, 0.50, 1.0),
+    # Gemini cache-write billing begins 2027-01-12; read-only cache discount through Dec 2026.
+    "gemini": ModelRateCard(0.10, 0.40, 0.10, 0.0),
 }
-
-CACHED_INPUT_DISCOUNT = 0.5
 HTTP_TIMEOUT_SEC = 120
 ANTHROPIC_VERSION = "2023-06-01"
 
@@ -116,18 +183,80 @@ def _normalize_model_id(model: str) -> str:
     return lowered
 
 
-def _pricing_for_model(model: str, provider: ProviderName) -> tuple[float, float]:
+def resolve_model_rate_card(model: str, provider: ProviderName) -> ModelRateCard:
     normalized = _normalize_model_id(model)
-    exact = PRICING_USD_PER_MTOK.get(normalized)
+    exact = MODEL_RATE_BY_PREFIX.get(normalized)
     if exact is not None:
         return exact
     best_key = ""
-    for key in PRICING_USD_PER_MTOK:
+    for key in MODEL_RATE_BY_PREFIX:
         if normalized.startswith(key) and len(key) > len(best_key):
             best_key = key
     if best_key:
-        return PRICING_USD_PER_MTOK[best_key]
-    return _PROVIDER_DEFAULT_PRICING[provider]
+        return MODEL_RATE_BY_PREFIX[best_key]
+    return _PROVIDER_DEFAULT_RATE[provider]
+
+
+def effective_model_rates(
+    model: str,
+    provider: ProviderName,
+    total_prompt_tokens: int,
+) -> tuple[float, float, float, float]:
+    """Return (input $/MTok, output $/MTok, cache_read_mult, cache_write_mult) after tier/long-context cliffs."""
+    card = resolve_model_rate_card(model, provider)
+    in_rate = card.input_mtok
+    out_rate = card.output_mtok
+    if card.tier_prompt_tokens is not None and total_prompt_tokens > card.tier_prompt_tokens:
+        if card.tier_input_mtok is not None:
+            in_rate = card.tier_input_mtok
+        if card.tier_output_mtok is not None:
+            out_rate = card.tier_output_mtok
+    cache_read = card.cache_read_mult
+    cache_write = card.cache_write_mult
+    if card.long_context_prompt_tokens is not None and total_prompt_tokens > card.long_context_prompt_tokens:
+        in_rate *= card.long_input_rate_mult
+        out_rate *= card.long_output_rate_mult
+        cache_read *= card.long_input_rate_mult
+        cache_write *= card.long_input_rate_mult
+    return in_rate, out_rate, cache_read, cache_write
+
+
+def compute_turn_cost_usd(
+    model: str,
+    provider: ProviderName,
+    *,
+    uncached_input_tokens: int,
+    output_tokens: int,
+    cached_input_tokens: int = 0,
+    cache_creation_tokens: int = 0,
+    total_prompt_tokens: int | None = None,
+) -> float:
+    uncached = max(0, int(uncached_input_tokens))
+    cached_read = max(0, int(cached_input_tokens))
+    cache_write = max(0, int(cache_creation_tokens))
+    out_tok = max(0, int(output_tokens))
+    total_prompt = total_prompt_tokens
+    if total_prompt is None:
+        total_prompt = uncached + cached_read + cache_write
+    in_rate, out_rate, cache_read_mult, cache_write_mult = effective_model_rates(
+        model,
+        provider,
+        total_prompt,
+    )
+    if provider == "gemini":
+        cache_write = 0
+        cache_write_mult = 0.0
+    return (
+        (uncached / 1_000_000) * in_rate
+        + (cached_read / 1_000_000) * in_rate * cache_read_mult
+        + (cache_write / 1_000_000) * in_rate * cache_write_mult
+        + (out_tok / 1_000_000) * out_rate
+    )
+
+
+def _pricing_for_model(model: str, provider: ProviderName) -> tuple[float, float]:
+    card = resolve_model_rate_card(model, provider)
+    return card.input_mtok, card.output_mtok
 
 
 def _is_official_openai_base(base_url: str | None) -> bool:
@@ -408,14 +537,48 @@ def manifest_to_anthropic_tools(manifest: dict[str, Any]) -> list[dict[str, Any]
     return tools
 
 
+_GEMINI_UNSUPPORTED_SCHEMA_KEYS = frozenset(
+    {
+        "additionalProperties",
+        "$schema",
+        "default",
+        "title",
+        "$defs",
+        "definitions",
+        "examples",
+    }
+)
+
+
+def _sanitize_gemini_schema(schema: Any) -> Any:
+    """Recursively strip JSON Schema keywords rejected by Gemini functionDeclarations."""
+    if isinstance(schema, list):
+        return [_sanitize_gemini_schema(item) for item in schema]
+    if not isinstance(schema, dict):
+        return schema
+    cleaned: dict[str, Any] = {}
+    for key, val in schema.items():
+        if key in _GEMINI_UNSUPPORTED_SCHEMA_KEYS:
+            continue
+        if key == "properties" and isinstance(val, dict):
+            cleaned[key] = {
+                str(prop_k): _sanitize_gemini_schema(prop_v)
+                for prop_k, prop_v in val.items()
+            }
+        else:
+            cleaned[key] = _sanitize_gemini_schema(val)
+    return cleaned
+
+
 def manifest_to_gemini_function_declarations(manifest: dict[str, Any]) -> list[dict[str, Any]]:
     decls: list[dict[str, Any]] = []
     for item in manifest.get("tools") or []:
+        raw_params = item.get("inputSchema") or {"type": "object", "properties": {}}
         decls.append(
             {
                 "name": item["name"],
                 "description": item.get("description", ""),
-                "parameters": item.get("inputSchema") or {"type": "object", "properties": {}},
+                "parameters": _sanitize_gemini_schema(raw_params),
             }
         )
     return decls
@@ -542,30 +705,21 @@ class LLMRunner:
 
     def _compute_cost_usd(
         self,
-        input_tokens: int,
+        uncached_input_tokens: int,
         output_tokens: int,
         cached_input_tokens: int = 0,
         *,
         cache_creation_tokens: int = 0,
+        total_prompt_tokens: int | None = None,
     ) -> float:
-        in_rate, out_rate = self._pricing()
-        if self.provider == "anthropic":
-            uncached = max(input_tokens, 0)
-            cache_read = max(cached_input_tokens, 0)
-            cache_create = max(cache_creation_tokens, 0)
-            return (
-                (uncached / 1_000_000) * in_rate
-                + (cache_read / 1_000_000) * in_rate * CACHED_INPUT_DISCOUNT
-                + (cache_create / 1_000_000) * in_rate * 1.25
-                + (output_tokens / 1_000_000) * out_rate
-            )
-        cached = min(max(cached_input_tokens, 0), max(input_tokens, 0))
-        uncached = max(input_tokens - cached, 0)
-        cached_rate = in_rate * CACHED_INPUT_DISCOUNT
-        return (
-            (uncached / 1_000_000) * in_rate
-            + (cached / 1_000_000) * cached_rate
-            + (output_tokens / 1_000_000) * out_rate
+        return compute_turn_cost_usd(
+            self.model,
+            self.provider,
+            uncached_input_tokens=uncached_input_tokens,
+            output_tokens=output_tokens,
+            cached_input_tokens=cached_input_tokens,
+            cache_creation_tokens=cache_creation_tokens,
+            total_prompt_tokens=total_prompt_tokens,
         )
 
     def _append_user_message(self, user_prompt: str) -> None:
@@ -785,7 +939,18 @@ class LLMRunner:
         details = usage.get("prompt_tokens_details") or {}
         if not isinstance(details, dict):
             details = {}
+        input_details = usage.get("input_tokens_details") or {}
+        if not isinstance(input_details, dict):
+            input_details = {}
         cached = int(details.get("cached_tokens") or usage.get("cached_tokens") or 0)
+        cache_write = int(
+            details.get("cache_write_tokens")
+            or details.get("cache_creation_tokens")
+            or input_details.get("cache_write_tokens")
+            or input_details.get("cache_creation_tokens")
+            or 0
+        )
+        self._last_cache_creation_tokens = cache_write
         return (
             text,
             int(usage.get("prompt_tokens") or 0),
@@ -799,7 +964,11 @@ class LLMRunner:
         self,
     ) -> tuple[str, int, int, int, list[ToolCall], dict[str, Any]]:
         api_key = os.environ.get("GEMINI_API_KEY")
-        if not api_key or not api_key.strip():
+        is_custom_proxy = bool(
+            self.gemini_base_url
+            and not self.gemini_base_url.lower().startswith("https://generativelanguage.googleapis.com")
+        )
+        if (not api_key or not api_key.strip()) and not is_custom_proxy:
             raise RuntimeError("GEMINI_API_KEY is required for live Gemini runs.")
         payload: dict[str, Any] = {
             "contents": list(self.messages),
@@ -812,10 +981,9 @@ class LLMRunner:
             if decls:
                 payload["tools"] = [{"functionDeclarations": decls}]
 
-        headers = {
-            "Content-Type": "application/json",
-            "x-goog-api-key": api_key.strip(),
-        }
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        if api_key and api_key.strip() and api_key.strip().upper() != "EMPTY":
+            headers["x-goog-api-key"] = api_key.strip()
         url = _gemini_generate_content_url(self.gemini_base_url, self.model)
         data = _post_json(url, payload, headers)
 
@@ -884,6 +1052,7 @@ class LLMRunner:
                 ) = self._call_anthropic()
                 cache_creation_tokens = getattr(self, "_last_cache_creation_tokens", 0)
             elif self.provider == "gemini":
+                self._last_cache_creation_tokens = 0
                 (
                     assistant_text,
                     input_tokens,
@@ -893,6 +1062,7 @@ class LLMRunner:
                     assistant_msg,
                 ) = self._call_gemini()
             else:
+                self._last_cache_creation_tokens = 0
                 (
                     assistant_text,
                     input_tokens,
@@ -901,27 +1071,32 @@ class LLMRunner:
                     tool_calls,
                     assistant_msg,
                 ) = self._call_openai()
+                cache_creation_tokens = getattr(self, "_last_cache_creation_tokens", 0)
         except Exception:
             del self.messages[snapshot_len:]
             raise
         latency_ms = (time.perf_counter() - started) * 1000.0
         self.messages.append(assistant_msg)
-        billable_input = (
-            getattr(self, "_last_anthropic_input_raw", input_tokens)
-            if self.provider == "anthropic"
-            else input_tokens
+        if self.provider == "anthropic":
+            uncached_input_tokens = max(0, int(getattr(self, "_last_anthropic_input_raw", input_tokens)))
+        elif self.provider == "openai":
+            uncached_input_tokens = max(
+                0,
+                int(input_tokens) - int(cached_input_tokens) - int(cache_creation_tokens),
+            )
+        else:
+            uncached_input_tokens = max(0, int(input_tokens) - int(cached_input_tokens))
+        total_prompt = (
+            uncached_input_tokens + int(cached_input_tokens) + int(cache_creation_tokens)
         )
         turn_cost = self._compute_cost_usd(
-            billable_input,
+            uncached_input_tokens,
             output_tokens,
             cached_input_tokens,
             cache_creation_tokens=cache_creation_tokens,
+            total_prompt_tokens=total_prompt,
         )
         self.cumulative_cost_usd += turn_cost
-        if self.provider == "anthropic":
-            uncached_input_tokens = max(0, int(getattr(self, "_last_anthropic_input_raw", input_tokens)))
-        else:
-            uncached_input_tokens = max(0, int(input_tokens) - int(cached_input_tokens))
         return TurnCompletion(
             assistant_text=assistant_text,
             latency_ms=latency_ms,

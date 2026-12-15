@@ -9,13 +9,17 @@ from typing import Any, Literal, Optional, Tuple
 
 from telemetry import (
     DynoRunSheet,
+    _fmt_wall_time,
     _js_json,
     _sanitize_tag_slug,
     _unique_result_path,
     calculate_polyscore,
+    compute_cache_reality_check,
     compute_effective_thermal,
+    compute_latency_stats,
     compute_structural_torque,
     load_dyno_sheet,
+    run_mode_badge,
 )
 
 RaceMode = Literal["compare", "ghost", "solo"]
@@ -81,6 +85,7 @@ def _comparable_signature(sheet: DynoRunSheet) -> dict[str, Any]:
         "invariant_mode": meta.get("invariant_mode") or "baseline",
         "tool_protocol": meta.get("tool_protocol"),
         "schema_churn_mode": meta.get("schema_churn_mode") or "off",
+        "noisy_returns": meta.get("noisy_returns") or "off",
         "mode": meta.get("mode"),
         "workload_verification_hash": sheet.workload_verification_hash or None,
         "total_turns": int(sheet.total_turns),
@@ -96,6 +101,7 @@ def _sheets_are_comparable(current: DynoRunSheet, candidate: DynoRunSheet) -> bo
         "invariant_mode",
         "tool_protocol",
         "schema_churn_mode",
+        "noisy_returns",
         "mode",
         "total_turns",
     ):
@@ -167,12 +173,18 @@ def extract_lane_telemetry(
     input_tokens = sum(int(getattr(t, "input_tokens", 0) or 0) for t in turns)
     output_tokens = sum(int(getattr(t, "output_tokens", 0) or 0) for t in turns)
     total_tokens = input_tokens + output_tokens
+    out_token_share_pct = (
+        (output_tokens / total_tokens) * 100.0 if total_tokens > 0 else 0.0
+    )
     total_cost_usd = float(getattr(turns[-1], "cumulative_cost_usd", 0.0) or 0.0) if turns else 0.0
     avg_latency_ms = (
         sum(float(getattr(t, "latency_ms", 0.0) or 0.0) for t in turns) / len(turns)
         if turns
         else 0.0
     )
+    lat_stats = compute_latency_stats(turns)
+    mode_badge = run_mode_badge(sheet)
+    crc = compute_cache_reality_check(sheet)
 
     bsfc_raw = meta.get("bsfc_avg")
     if bsfc_raw is not None:
@@ -267,9 +279,17 @@ def extract_lane_telemetry(
         "thermal_grade": _clean_text(thermal_grade),
         "input_tokens": int(input_tokens),
         "output_tokens": int(output_tokens),
+        "out_token_share_pct": round(out_token_share_pct, 2),
         "total_tokens": int(total_tokens),
         "total_cost_usd": round(total_cost_usd, 6),
         "avg_latency_ms": round(avg_latency_ms, 2),
+        "total_wall_ms": round(float(lat_stats["total_wall_ms"]), 2),
+        "median_latency_ms": round(float(lat_stats["median_latency_ms"]), 2),
+        "p95_latency_ms": round(float(lat_stats["p95_latency_ms"]), 2),
+        "run_mode_badge": mode_badge,
+        "cache_reality_warm_usd": float(crc.get("warm_usd", 0.0)),
+        "cache_reality_output_share_pct": float(crc.get("warm_output_share_pct", 0.0)),
+        "cache_reality_label": _clean_text(crc.get("rate_card_label", "")),
         "bsfc_avg": round(bsfc_avg, 2),
         "bloat_turns": int(bloat_turns),
         "payload_reduction_pct": round(payload_reduction_pct, 2) if payload_reduction_pct is not None else None,
@@ -469,6 +489,14 @@ def _fmt_integrity(lane: dict[str, Any]) -> tuple[str, str]:
     return f"{lane['intact_turns']}/{lane['total_turns']} INTACT", "good"
 
 
+def _fmt_in_out_split_line(lane: dict[str, Any]) -> str:
+    share = float(lane.get("out_token_share_pct") or 0.0)
+    return (
+        f"In: {int(lane['input_tokens']):,} | Out: {int(lane['output_tokens']):,} "
+        f"({share:.1f}% of tokens)"
+    )
+
+
 def _fmt_track_load(lane: dict[str, Any]) -> str:
     track = str(lane.get("track") or "sql").upper()
     load_raw = str(lane.get("load") or "stage2").upper()
@@ -531,7 +559,15 @@ def _render_receipt_html(payload: dict[str, Any]) -> str:
         out_pct = _pct_change(float(top["output_tokens"]), float(bot["output_tokens"]))
         in_str = f"{in_pct:+.1f}%" if in_pct is not None else "0.0%"
         out_str = f"{out_pct:+.1f}%" if out_pct is not None else "0.0%"
-        in_out_delta = f"(IN {in_str} | OUT {out_str})"
+        if in_pct is None and int(bot["input_tokens"]) > int(top["input_tokens"]):
+            in_str = "+100.0%"
+        if out_pct is None and int(bot["output_tokens"]) > int(top["output_tokens"]):
+            out_str = "+100.0%"
+        in_abs_delta = int(bot["input_tokens"]) - int(top["input_tokens"])
+        out_abs_delta = int(bot["output_tokens"]) - int(top["output_tokens"])
+        in_out_delta = f"(IN {in_abs_delta:+,} / {in_str} | OUT {out_abs_delta:+,} / {out_str})"
+        out_delta_cls = "good" if out_abs_delta < 0 else ("bad" if out_abs_delta > 0 else "neutral")
+        out_delta_pill = f"{out_abs_delta:+,} / {out_str}"
 
         cost_delta_txt, cost_delta_cls = _fmt_saved_pct(
             float(top["total_cost_usd"]),
@@ -543,6 +579,31 @@ def _render_receipt_html(payload: dict[str, Any]) -> str:
             float(bot["avg_latency_ms"]),
             unit_word="FASTER",
         )
+        med_delta_txt, med_delta_cls = _fmt_saved_pct(
+            float(top.get("median_latency_ms", top["avg_latency_ms"])),
+            float(bot.get("median_latency_ms", bot["avg_latency_ms"])),
+            unit_word="FASTER",
+        )
+        p95_delta_txt, p95_delta_cls = _fmt_saved_pct(
+            float(top.get("p95_latency_ms", top["avg_latency_ms"])),
+            float(bot.get("p95_latency_ms", bot["avg_latency_ms"])),
+            unit_word="FASTER",
+        )
+        wall_delta_txt, wall_delta_cls = _fmt_saved_pct(
+            float(top.get("total_wall_ms", 0.0)),
+            float(bot.get("total_wall_ms", 0.0)),
+            unit_word="FASTER",
+        )
+
+        top_mode_badge = str(top.get("run_mode_badge") or "LIVE API")
+        bot_mode_badge = str(bot.get("run_mode_badge") or "LIVE API")
+        top_mode_cls = "mode-pill-sim" if top_mode_badge == "SIMULATED" else "mode-pill-live"
+        bot_mode_cls = "mode-pill-sim" if bot_mode_badge == "SIMULATED" else "mode-pill-live"
+        mode_mismatch_html = ""
+        if top_mode_badge != bot_mode_badge:
+            mode_mismatch_html = (
+                f'<div class="mode-warn-slip">WARNING: MIXED MODES ({escape(top_mode_badge)} vs {escape(bot_mode_badge)})</div>'
+            )
 
         top_badge = "PRIOR" if race_mode == "ghost" else "LANE A"
         bot_badge = "CURRENT" if race_mode == "ghost" else "LANE B"
@@ -552,17 +613,23 @@ def _render_receipt_html(payload: dict[str, Any]) -> str:
             lane_header_html = (
                 f'<div class="lane-tags">'
                 f'<span class="lane-pill {top_cls}">{escape(top["display_name"])}</span>'
+                f'<span class="lane-pill {top_mode_cls}">{escape(top_mode_badge)}</span>'
                 f'<span class="vs-sep">VS</span>'
                 f'<span class="lane-pill lane-b">{escape(bot["display_name"])}</span>'
+                f'<span class="lane-pill {bot_mode_cls}">{escape(bot_mode_badge)}</span>'
                 f'</div>'
+                f'{mode_mismatch_html}'
             )
         else:
             lane_header_html = (
                 f'<div class="lane-tags">'
                 f'<span class="lane-pill {top_cls}">{escape(top_badge)}: {escape(top["display_name"])}</span>'
+                f'<span class="lane-pill {top_mode_cls}">{escape(top_mode_badge)}</span>'
                 f'<span class="vs-sep">VS</span>'
                 f'<span class="lane-pill lane-b">{escape(bot_badge)}: {escape(bot["display_name"])}</span>'
+                f'<span class="lane-pill {bot_mode_cls}">{escape(bot_mode_badge)}</span>'
                 f'</div>'
+                f'{mode_mismatch_html}'
             )
 
         hero_score_html = f"""
@@ -604,9 +671,14 @@ def _render_receipt_html(payload: dict[str, Any]) -> str:
               <td class="m-delta"><span class="delta-pill delta-{tok_delta_cls}">{escape(tok_delta_txt)}</span></td>
             </tr>
             <tr class="metric-sub">
-              <td class="m-key sub-key">IN / OUT</td>
-              <td class="m-val sub-val">{bot["input_tokens"]:,} IN / {bot["output_tokens"]:,} OUT</td>
+              <td class="m-key sub-key">IN / OUT SPLIT</td>
+              <td class="m-val sub-val">{escape(_fmt_in_out_split_line(top))} -&gt; <strong>{escape(_fmt_in_out_split_line(bot))}</strong></td>
               <td class="m-delta sub-delta">{escape(in_out_delta)}</td>
+            </tr>
+            <tr class="metric-main">
+              <td class="m-key">OUTPUT TOKENS</td>
+              <td class="m-val">{top["output_tokens"]:,} -&gt; <strong>{bot["output_tokens"]:,}</strong></td>
+              <td class="m-delta"><span class="delta-pill delta-{out_delta_cls}">{escape(out_delta_pill)}</span></td>
             </tr>""",
             f"""<tr class="metric-main">
               <td class="m-key">EST. COST</td>
@@ -617,6 +689,16 @@ def _render_receipt_html(payload: dict[str, Any]) -> str:
               <td class="m-key">AVG LATENCY</td>
               <td class="m-val">{top["avg_latency_ms"]:,.1f}ms -> <strong>{bot["avg_latency_ms"]:,.1f}ms</strong></td>
               <td class="m-delta"><span class="delta-pill delta-{lat_delta_cls}">{escape(lat_delta_txt)}</span></td>
+            </tr>
+            <tr class="metric-sub">
+              <td class="m-key sub-key">MED / P95 / WALL</td>
+              <td class="m-val sub-val">{top.get("median_latency_ms", 0.0):,.0f}/{top.get("p95_latency_ms", 0.0):,.0f}ms ({_fmt_wall_time(top.get("total_wall_ms", 0.0))}) -> <strong>{bot.get("median_latency_ms", 0.0):,.0f}/{bot.get("p95_latency_ms", 0.0):,.0f}ms ({_fmt_wall_time(bot.get("total_wall_ms", 0.0))})</strong></td>
+              <td class="m-delta sub-delta">MED {escape(med_delta_txt)} | P95 {escape(p95_delta_txt)} | WALL {escape(wall_delta_txt)}</td>
+            </tr>""",
+            f"""<tr class="metric-main">
+              <td class="m-key">CACHE REALITY (WARM)</td>
+              <td class="m-val">${top.get("cache_reality_warm_usd", 0.0):.4f} ({top.get("cache_reality_output_share_pct", 0.0):.0f}% out) -> <strong>${bot.get("cache_reality_warm_usd", 0.0):.4f} ({bot.get("cache_reality_output_share_pct", 0.0):.0f}% out)</strong></td>
+              <td class="m-delta"><span class="sub-delta">WARM CACHE</span></td>
             </tr>""",
             f"""<tr class="metric-main">
               <td class="m-key">BSFC / BLOAT</td>
@@ -636,9 +718,12 @@ def _render_receipt_html(payload: dict[str, Any]) -> str:
                 </tr>"""
             )
     else:
+        bot_mode_badge = str(bot.get("run_mode_badge") or "LIVE API")
+        bot_mode_cls = "mode-pill-sim" if bot_mode_badge == "SIMULATED" else "mode-pill-live"
         lane_header_html = (
             f'<div class="lane-tags">'
             f'<span class="lane-pill lane-b">ACTIVE: {escape(bot["short_name"])}</span>'
+            f'<span class="lane-pill {bot_mode_cls}">{escape(bot_mode_badge)}</span>'
             f'<span class="lane-pill lane-muted">SOLO CLASS</span>'
             f'</div>'
         )
@@ -673,8 +758,8 @@ def _render_receipt_html(payload: dict[str, Any]) -> str:
               <td class="m-delta"><span class="sub-delta">TOTAL BURN</span></td>
             </tr>
             <tr class="metric-sub">
-              <td class="m-key sub-key">IN / OUT</td>
-              <td class="m-val sub-val">{bot["input_tokens"]:,} IN / {bot["output_tokens"]:,} OUT</td>
+              <td class="m-key sub-key">IN / OUT SPLIT</td>
+              <td class="m-val sub-val">{escape(_fmt_in_out_split_line(bot))}</td>
               <td class="m-delta sub-delta">SPLIT</td>
             </tr>""",
             f"""<tr class="metric-main">
@@ -686,6 +771,16 @@ def _render_receipt_html(payload: dict[str, Any]) -> str:
               <td class="m-key">AVG LATENCY</td>
               <td class="m-val"><strong>{bot["avg_latency_ms"]:,.1f}ms</strong></td>
               <td class="m-delta"><span class="sub-delta">PER TURN</span></td>
+            </tr>
+            <tr class="metric-sub">
+              <td class="m-key sub-key">MED / P95 / WALL</td>
+              <td class="m-val sub-val"><strong>{bot.get("median_latency_ms", 0.0):,.1f}ms</strong> / <strong>{bot.get("p95_latency_ms", 0.0):,.1f}ms</strong> / <strong>{_fmt_wall_time(bot.get("total_wall_ms", 0.0))}</strong></td>
+              <td class="m-delta sub-delta">WALL TIME</td>
+            </tr>""",
+            f"""<tr class="metric-main">
+              <td class="m-key">CACHE REALITY (WARM)</td>
+              <td class="m-val"><strong>${bot.get("cache_reality_warm_usd", 0.0):.4f}</strong> ({bot.get("cache_reality_output_share_pct", 0.0):.0f}% output share)</td>
+              <td class="m-delta"><span class="sub-delta">{escape(str(bot.get("cache_reality_label") or "WARM CACHE")[:28])}</span></td>
             </tr>""",
             f"""<tr class="metric-main">
               <td class="m-key">BSFC / BLOAT</td>
@@ -1114,6 +1209,19 @@ def render_timeslip_html(
     .lane-b {{ color: var(--amber); border-color: rgba(245, 158, 11, 0.5); }}
     .lane-ghost {{ color: var(--cyan); border-color: rgba(56, 189, 248, 0.5); }}
     .lane-muted {{ color: var(--muted); }}
+    .mode-pill-sim {{ color: var(--amber); border-color: rgba(245, 158, 11, 0.6); background: rgba(245, 158, 11, 0.14); }}
+    .mode-pill-live {{ color: var(--green); border-color: rgba(34, 197, 94, 0.6); background: rgba(34, 197, 94, 0.14); }}
+    .mode-warn-slip {{
+      margin-top: 8px;
+      padding: 4px 10px;
+      border-radius: 4px;
+      font-size: 11px;
+      font-weight: 800;
+      letter-spacing: 0.08em;
+      color: var(--red);
+      border: 1px solid rgba(239, 68, 68, 0.65);
+      background: rgba(239, 68, 68, 0.16);
+    }}
     .vs-sep {{ color: var(--muted); font-weight: 700; }}
     .tear-line {{
       margin: 14px 0;

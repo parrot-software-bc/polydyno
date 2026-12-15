@@ -13,6 +13,7 @@ from telemetry import (
     export_html_compare_chart,
     export_html_dyno_chart,
     export_markdown_report,
+    finalize_polyscore,
 )
 
 
@@ -150,6 +151,7 @@ def test_compare_chart_full_kpi_grid_and_tables(tmp_path: Path) -> None:
         "Thermal Efficiency",
         "Net Diff (Cumulative)",
         "Collateral Churn (Excess Edit Dist)",
+        "Output Tokens",
         "Total Tokens (In+Out)",
         "Total Cost",
         "Invariant Pass Rate",
@@ -169,6 +171,41 @@ def test_compare_chart_full_kpi_grid_and_tables(tmp_path: Path) -> None:
     assert "Polycracker ECU" in html
     assert "Polycracker MCP Server" not in html
     assert "https://polycracker.dev" in html
+    assert "warm-cost out" in html
+    assert "Total Output Tokens" in html
+
+
+def test_compare_markdown_promotes_output_tokens(tmp_path: Path) -> None:
+    sheet_a = DynoRunSheet(
+        started_at=datetime.now(timezone.utc).isoformat(),
+        provider="sim",
+        model="sim",
+        total_turns=2,
+        metadata={"tag": "stock"},
+        turns=[
+            _turn(1, input_tokens=1000, output_tokens=200, cumulative_cost_usd=0.01),
+            _turn(2, input_tokens=1000, output_tokens=100, cumulative_cost_usd=0.02),
+        ],
+    )
+    sheet_b = DynoRunSheet(
+        started_at=datetime.now(timezone.utc).isoformat(),
+        provider="sim",
+        model="sim",
+        total_turns=2,
+        metadata={"tag": "tuned"},
+        turns=[
+            _turn(1, input_tokens=800, output_tokens=50, cumulative_cost_usd=0.008),
+            _turn(2, input_tokens=800, output_tokens=0, cumulative_cost_usd=0.015),
+        ],
+    )
+    finalize_polyscore(sheet_a)
+    finalize_polyscore(sheet_b)
+    md = export_markdown_report(sheet_a, tmp_path, compare_sheet=sheet_b).read_text(encoding="utf-8")
+    assert "| Output tokens |" in md
+    assert "Output token share (of in+out)" in md
+    assert "Warm-cache output cost share" in md
+    assert "Stock vs Tuned output token delta" in md
+    assert "-250" in md.replace(",", "")
 
 
 def test_compare_chart_mismatched_short_runs_and_api_error(tmp_path: Path) -> None:

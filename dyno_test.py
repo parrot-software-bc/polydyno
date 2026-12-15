@@ -53,7 +53,14 @@ from providers import (
     is_fatal_provider_error,
     is_retryable_provider_error,
 )
-from floor_tokens import estimate_turn1_floor_tokens, serialize_native_tools_for_floor
+from floor_tokens import count_text_tokens, estimate_turn1_floor_tokens, serialize_native_tools_for_floor
+from mcp_capture import (
+    capture_mcp_tools_from_url,
+    compute_external_tools_sha256,
+    load_external_mcp_tools,
+    merge_external_tools,
+    parse_mcp_headers,
+)
 from telemetry import (
     DynoDashboard,
     DynoRunSheet,
@@ -66,6 +73,8 @@ from telemetry import (
     finalize_polyscore,
     load_dyno_sheet,
     render_summary,
+    run_mode_compare_banner,
+    run_mode_label,
     scoring_version_compare_banner,
     verify_sheet_integrity,
 )
@@ -79,6 +88,7 @@ from bundle_paths import bundle_data_root
 from workload import (
     InvariantMode,
     LoadStage,
+    NoisyReturnsLevel,
     build_workload_turns,
     compute_workload_verification_hash,
     decorate_turn_prompt,
@@ -129,7 +139,7 @@ def _package_version() -> str:
 
         return version("polydyno")
     except Exception:
-        return "0.6.1"
+        return "0.7.0"
 
 
 def _console() -> "Console":
@@ -217,7 +227,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--model",
         default=None,
-        help="Override model id (Anthropic/OpenAI/Gemini — e.g. claude-sonnet-4-5, gpt-4.1, gemini-2.0-flash)",
+        help="Override model id (Anthropic/OpenAI/Gemini — defaults: claude-sonnet-5-5, gpt-6.2-sol, gemini-4-hydrogen)",
     )
     parser.add_argument(
         "--base-url",
@@ -348,6 +358,75 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Attach Anthropic ephemeral prompt-cache breakpoints on live Anthropic requests (default: off)",
     )
     parser.add_argument(
+        "--mcp-url",
+        default=None,
+        metavar="URL",
+        help="Capture real tools/list from a live HTTP/SSE MCP server and merge onto Cylinder 4 brokerage tools (--track mcp)",
+    )
+    parser.add_argument(
+        "--mcp-manifest",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help="Merge external MCP tool definitions from a local JSON file onto Cylinder 4 brokerage tools (--track mcp)",
+    )
+    parser.add_argument(
+        "--mcp-header",
+        action="append",
+        default=[],
+        metavar="KEY:VALUE",
+        help="Extra HTTP header for --mcp-url capture (repeatable, e.g. 'Authorization: Bearer ...')",
+    )
+    parser.add_argument(
+        "--noisy-returns",
+        choices=("off", "realistic", "heavy"),
+        default="off",
+        help="Simulate realistic verbose gateway/tool return payloads (off|realistic|heavy; default: off)",
+    )
+    parser.add_argument(
+        "--cache-ttl-turns",
+        type=int,
+        default=5,
+        metavar="N",
+        help="Turns between cache TTL expirations in the Cache Reality Check human-paced scenario (default: 5)",
+    )
+    parser.add_argument(
+        "--ab",
+        action="store_true",
+        default=False,
+        help="Run back-to-back stock (Pass A) and tuned (Pass B) pulls and emit head-to-head comparison artifacts",
+    )
+    parser.add_argument(
+        "--tuned-base-url",
+        default=None,
+        metavar="URL",
+        help="Override provider base URL for Pass B in --ab live mode (Anthropic, OpenAI, or Gemini)",
+    )
+    parser.add_argument(
+        "--tuned-payload-transform",
+        default=None,
+        metavar="SPEC",
+        help="Apply a payload transform plugin/shell command to Pass B in --ab mode",
+    )
+    parser.add_argument(
+        "--stock-tag",
+        default="stock",
+        metavar="TAG",
+        help="Tag label for Pass A in --ab mode (default: stock)",
+    )
+    parser.add_argument(
+        "--tuned-tag",
+        default="tuned",
+        metavar="TAG",
+        help="Tag label for Pass B in --ab mode (default: tuned)",
+    )
+    parser.add_argument(
+        "--allow-mixed-modes",
+        action="store_true",
+        default=False,
+        help="Allow --compare to proceed when one sheet is SIMULATED and the other is LIVE API",
+    )
+    parser.add_argument(
         "--direct",
         "--no-anim",
         action="store_true",
@@ -377,12 +456,14 @@ def _resolve_live_base_urls(args: argparse.Namespace) -> tuple[str | None, str |
         cli_base,
         args.anthropic_base_url or os.environ.get("ANTHROPIC_BASE_URL") or None,
     )
-    if args.provider == "gemini":
+    if args.provider == "anthropic":
+        base_url = None
+    elif args.provider == "gemini":
         base_url = cli_base or os.environ.get("GEMINI_BASE_URL") or None
     elif args.provider == "openai":
         base_url = cli_base or os.environ.get("OPENAI_BASE_URL") or None
     else:
-        base_url = cli_base or os.environ.get("OPENAI_BASE_URL") or None
+        base_url = cli_base or None
     return base_url, anthropic_base_url
 
 
@@ -395,6 +476,8 @@ def _resolve_max_retries(args: argparse.Namespace) -> int:
 
 
 def _validate_args(args: argparse.Namespace) -> None:
+    if getattr(args, "ab", False) and (getattr(args, "compare", None) or getattr(args, "verify", None)):
+        raise SystemExit("--ab cannot be combined with --compare or --verify")
     if getattr(args, "verify", None):
         path = Path(args.verify)
         if not path.is_file():
@@ -405,6 +488,9 @@ def _validate_args(args: argparse.Namespace) -> None:
             path = Path(sheet_path)
             if not path.is_file():
                 raise SystemExit(f"--compare {label} not found: {path}")
+        cache_ttl = getattr(args, "cache_ttl_turns", 5)
+        if cache_ttl is not None and cache_ttl < 1:
+            raise SystemExit("--cache-ttl-turns must be at least 1")
         return
     if not args.schema.is_file():
         raise SystemExit(f"--schema not found: {args.schema}")
@@ -414,15 +500,46 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise SystemExit("--max-turns cannot exceed 50")
     if args.max_retries is not None and args.max_retries < 0:
         raise SystemExit("--max-retries cannot be negative")
+    cache_ttl = getattr(args, "cache_ttl_turns", 5)
+    if cache_ttl is not None and cache_ttl < 1:
+        raise SystemExit("--cache-ttl-turns must be at least 1")
     if args.prompt_file is not None and not args.prompt_file.is_file():
         raise SystemExit(f"--prompt-file not found: {args.prompt_file}")
-    if getattr(args, "track", "sql") == "mcp":
+    track = getattr(args, "track", "sql")
+    if track == "mcp":
         if not args.manifest.is_file():
             raise SystemExit(f"--manifest not found: {args.manifest}")
+    mcp_url = getattr(args, "mcp_url", None)
+    mcp_manifest = getattr(args, "mcp_manifest", None)
+    mcp_headers = getattr(args, "mcp_header", None) or []
+    if mcp_url and mcp_manifest:
+        raise SystemExit("--mcp-url and --mcp-manifest are mutually exclusive")
+    if (mcp_url or mcp_manifest) and track != "mcp":
+        raise SystemExit("--mcp-url and --mcp-manifest require --track mcp")
+    if mcp_manifest is not None and not Path(mcp_manifest).is_file():
+        raise SystemExit(f"--mcp-manifest not found: {mcp_manifest}")
+    if mcp_headers and not mcp_url:
+        raise SystemExit("--mcp-header requires --mcp-url")
+    if mcp_headers:
+        try:
+            parse_mcp_headers(mcp_headers)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
+    tuned_base = getattr(args, "tuned_base_url", None)
+    tuned_transform = getattr(args, "tuned_payload_transform", None)
+    if getattr(args, "ab", False):
+        if not tuned_base and not tuned_transform:
+            raise SystemExit("--ab requires --tuned-base-url and/or --tuned-payload-transform")
+        effective_mode = args.mode or _default_mode()
+        if tuned_base and effective_mode != "live":
+            raise SystemExit("--tuned-base-url requires --mode live")
+    else:
+        if tuned_base or tuned_transform:
+            raise SystemExit("--tuned-base-url and --tuned-payload-transform require --ab")
     if args.invariants is not None and not args.invariants.is_file():
         raise SystemExit(f"--invariants not found: {args.invariants}")
     churn_mode = getattr(args, "mcp_schema_churn", "off")
-    if churn_mode == "scheduled" and getattr(args, "track", "sql") != "mcp":
+    if churn_mode == "scheduled" and track != "mcp":
         raise SystemExit("--mcp-schema-churn scheduled requires --track mcp")
     if churn_mode == "scheduled":
         churn_cfg = args.mcp_schema_churn_config or default_schema_churn_config_path()
@@ -705,6 +822,62 @@ def _open_in_browser(target: Path) -> None:
             pass
 
 
+def _reconcile_token_breakdown(
+    total_input_tokens: int,
+    raw_schema_tokens: int,
+    raw_tool_return_tokens: int,
+) -> tuple[int, int, int]:
+    """Reconcile client-side schema + tool-return estimates to provider input_tokens.
+
+    Guarantees ``schema_tokens + tool_return_tokens + history_tokens == total_input_tokens``
+    with all non-negative components. When an external proxy compresses payloads in transit
+    so ``total_input_tokens < raw_schema + raw_tool``, scales schema and tool shares
+    proportionally and sets ``history_tokens = 0``.
+    """
+    total = max(0, int(total_input_tokens))
+    if total <= 0:
+        return 0, 0, 0
+    raw_schema = max(0, int(raw_schema_tokens))
+    raw_tool = max(0, int(raw_tool_return_tokens))
+    if raw_schema + raw_tool <= total:
+        return raw_schema, raw_tool, total - raw_schema - raw_tool
+    denom = raw_schema + raw_tool
+    schema = min(total, max(0, int(round(total * (raw_schema / denom)))))
+    tool = total - schema
+    return schema, tool, 0
+
+
+def _resolve_external_mcp_capture(
+    args: argparse.Namespace,
+    bundled_manifest: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Optionally capture/load external MCP tools and merge onto Cylinder 4 manifest."""
+    mcp_url = getattr(args, "mcp_url", None)
+    mcp_manifest = getattr(args, "mcp_manifest", None)
+    if not mcp_url and not mcp_manifest:
+        return bundled_manifest, None
+    if mcp_url:
+        headers = parse_mcp_headers(getattr(args, "mcp_header", None) or [])
+        external_tools, source_info = capture_mcp_tools_from_url(str(mcp_url), headers=headers)
+        source_type = "url"
+        source = str(mcp_url)
+    else:
+        external_tools, source_info = load_external_mcp_tools(mcp_manifest)
+        source_type = "manifest"
+        source = str(mcp_manifest)
+    merged_manifest, merge_meta = merge_external_tools(
+        bundled_manifest,
+        external_tools,
+        sources=[source_info],
+    )
+    capture_meta: dict[str, Any] = {
+        "source_type": source_type,
+        "source": source,
+        **merge_meta,
+    }
+    return merged_manifest, capture_meta
+
+
 def run_compare(
     sheet_a: str,
     sheet_b: str,
@@ -713,9 +886,33 @@ def run_compare(
     no_open: bool = False,
     direct: bool = False,
     no_timeslip: bool = False,
+    allow_mixed_modes: bool = False,
+    cache_ttl_turns: int | None = None,
 ) -> int:
-    report_path = export_markdown_report_from_paths(sheet_a, sheet_b)
-    chart_path = export_html_compare_chart_from_paths(sheet_a, sheet_b)
+    console = _console()
+    sheet_a_obj = load_dyno_sheet(sheet_a)
+    sheet_b_obj = load_dyno_sheet(sheet_b)
+    mode_banner = run_mode_compare_banner(sheet_a_obj, sheet_b_obj)
+    if mode_banner and not allow_mixed_modes:
+        console.print(f"[bold red]{mode_banner}[/bold red]")
+        console.print(
+            "[red]Refusing mixed SIMULATED vs LIVE API comparison by default. "
+            "Pass --allow-mixed-modes to override.[/red]"
+        )
+        return 2
+    if mode_banner:
+        console.print(f"[bold red]{mode_banner}[/bold red]")
+
+    report_path = export_markdown_report_from_paths(
+        sheet_a,
+        sheet_b,
+        cache_ttl_turns=cache_ttl_turns,
+    )
+    chart_path = export_html_compare_chart_from_paths(
+        sheet_a,
+        sheet_b,
+        cache_ttl_turns=cache_ttl_turns,
+    )
     timeslip_path: Path | None = None
     if not no_timeslip:
         timeslip_path = export_compare_timeslip_html_from_paths(
@@ -724,8 +921,7 @@ def run_compare(
             chart_filename=chart_path.name,
             results_dir=chart_path.parent,
         )
-    console = _console()
-    banner = scoring_version_compare_banner(load_dyno_sheet(sheet_a), load_dyno_sheet(sheet_b))
+    banner = scoring_version_compare_banner(sheet_a_obj, sheet_b_obj)
     if banner:
         console.print(f"[yellow]{banner}[/yellow]")
     console.print(f"[green]Dyno compare report written to[/green] [cyan]{report_path}[/cyan]")
@@ -744,12 +940,26 @@ def run_compare(
     return 0
 
 
-def _run_mcp_dyno(args: argparse.Namespace) -> int:
+def _run_mcp_dyno(
+    args: argparse.Namespace,
+    *,
+    pre_captured_mcp: tuple[dict[str, Any], dict[str, Any] | None] | None = None,
+    return_sheet_path: bool = False,
+) -> int | tuple[int, Path]:
     """Execute the Cylinder 4 50-turn MCP / tool-call endurance benchmark."""
     mode = args.mode or _default_mode()
     manifest_path = args.manifest
     invariants_file = args.invariants or DEFAULT_MCP_INVARIANTS_PATH
-    canonical_manifest = load_mcp_manifest(manifest_path)
+    bundled_manifest = load_mcp_manifest(manifest_path)
+    if pre_captured_mcp is not None:
+        canonical_manifest = copy.deepcopy(pre_captured_mcp[0])
+        external_capture_meta = copy.deepcopy(pre_captured_mcp[1])
+    else:
+        canonical_manifest, external_capture_meta = _resolve_external_mcp_capture(
+            args, bundled_manifest
+        )
+    noisy_returns: NoisyReturnsLevel = getattr(args, "noisy_returns", "off")
+    cache_ttl_turns = int(getattr(args, "cache_ttl_turns", 5) or 5)
     invariants = load_invariants(invariants_file)
     schema_churn_mode = getattr(args, "mcp_schema_churn", "off")
     churn_config = None
@@ -876,6 +1086,15 @@ def _run_mcp_dyno(args: argparse.Namespace) -> int:
         )
     if args.tag:
         metadata["tag"] = args.tag
+    metadata["noisy_returns"] = noisy_returns
+    metadata["cache_ttl_turns"] = cache_ttl_turns
+    metadata["reference_provider"] = str(getattr(args, "provider", "anthropic"))
+    if external_capture_meta is not None:
+        metadata["mcp_external_capture"] = external_capture_meta
+        metadata["canonical_workload_hash"] = compute_mcp_workload_verification_hash(
+            manifest_path,
+            invariants_file,
+        )
 
     sheet = DynoRunSheet(
         started_at=started_at,
@@ -890,6 +1109,7 @@ def _run_mcp_dyno(args: argparse.Namespace) -> int:
     dashboard.start()
     exit_code = 0
     last_valid_turn = 0
+    cumulative_tool_return_tokens = 0
 
     try:
         for workload_turn in workload_turns[: args.max_turns]:
@@ -1088,6 +1308,7 @@ def _run_mcp_dyno(args: argparse.Namespace) -> int:
                 tool_resp_name,
                 tool_resp_args,
                 load=load,
+                noisy_returns=noisy_returns,
             )
             if transformer is not None:
                 tool_response_payload = transformer.transform(
@@ -1097,6 +1318,30 @@ def _run_mcp_dyno(args: argparse.Namespace) -> int:
                     turn=workload_turn.turn,
                 )
             runner.append_tool_result(latest_completion.tool_calls, tool_response_payload)
+
+            # Estimate per-turn input token source breakdown reconciled to provider input_tokens.
+            schema_text_now = runner.system_prompt
+            if tool_protocol == "native":
+                schema_text_now = (
+                    f"{schema_text_now}\n{serialize_native_tools_for_floor(live_manifest)}"
+                )
+            per_call_schema_toks, _ = count_text_tokens(schema_text_now)
+            call_count = 1 + repair_attempts
+            schema_toks, tool_ret_toks, history_toks = _reconcile_token_breakdown(
+                total_in_tokens,
+                per_call_schema_toks * call_count,
+                cumulative_tool_return_tokens * call_count,
+            )
+            try:
+                tool_resp_serialized = (
+                    tool_response_payload
+                    if isinstance(tool_response_payload, str)
+                    else json.dumps(tool_response_payload, ensure_ascii=False)
+                )
+            except (TypeError, ValueError):
+                tool_resp_serialized = str(tool_response_payload)
+            added_tool_toks, _ = count_text_tokens(tool_resp_serialized)
+            cumulative_tool_return_tokens += added_tool_toks
 
             cascading_regressions = len(seen_cascading_ids)
             recovered_cleanly = bool(
@@ -1125,6 +1370,9 @@ def _run_mcp_dyno(args: argparse.Namespace) -> int:
                 input_tokens=total_in_tokens,
                 output_tokens=total_out_tokens,
                 cached_input_tokens=total_cached_tokens,
+                schema_tokens=schema_toks,
+                tool_return_tokens=tool_ret_toks,
+                history_tokens=history_toks,
                 **_cache_telemetry_from_totals(
                     total_cache_creation=total_cache_creation,
                     total_uncached=total_uncached,
@@ -1193,14 +1441,21 @@ def _run_mcp_dyno(args: argparse.Namespace) -> int:
         sheet.metadata["schema_churn_cost_penalty_usd"] = cost_penalty
 
     sheet.finished_at = datetime.now(timezone.utc).isoformat()
+    ext_sha = (
+        str(external_capture_meta["external_tools_sha256"])
+        if external_capture_meta is not None
+        else None
+    )
     sheet.workload_verification_hash = compute_mcp_workload_verification_hash(
         manifest_path,
         invariants_file,
+        external_tools_sha256=ext_sha,
+        noisy_returns=noisy_returns,
     )
     finalize_polyscore(sheet)
     export_path = export_dyno_sheet(sheet)
-    chart_path = export_html_dyno_chart(sheet)
-    report_path = export_markdown_report(sheet)
+    chart_path = export_html_dyno_chart(sheet, cache_ttl_turns=cache_ttl_turns)
+    report_path = export_markdown_report(sheet, cache_ttl_turns=cache_ttl_turns)
     no_timeslip = bool(getattr(args, "no_timeslip", False))
     direct = bool(getattr(args, "direct", False) or getattr(args, "no_anim", False))
     timeslip_path: Path | None = None
@@ -1229,27 +1484,51 @@ def _run_mcp_dyno(args: argparse.Namespace) -> int:
         )
         _open_in_browser(target)
 
+    if return_sheet_path:
+        return exit_code, export_path
     return exit_code
 
 
-def run_dyno(args: argparse.Namespace) -> int:
+def _execute_dyno_run(
+    args: argparse.Namespace,
+    *,
+    pre_captured_mcp: tuple[dict[str, Any], dict[str, Any] | None] | None = None,
+) -> tuple[int, Path]:
+    """Internal helper executing one SQL or MCP pull and returning ``(exit_code, sheet_path)``."""
     load_dotenv()
     _validate_args(args)
 
     if getattr(args, "track", "sql") == "mcp":
-        return _run_mcp_dyno(args)
+        res = _run_mcp_dyno(
+            args,
+            pre_captured_mcp=pre_captured_mcp,
+            return_sheet_path=True,
+        )
+        assert isinstance(res, tuple)
+        return res
 
+    return _run_sql_dyno(args)
+
+
+def run_dyno(args: argparse.Namespace) -> int:
+    exit_code, _ = _execute_dyno_run(args)
+    return exit_code
+
+
+def _run_sql_dyno(args: argparse.Namespace) -> tuple[int, Path]:
     mode = args.mode or _default_mode()
     schema_sql = args.schema.read_text(encoding="utf-8")
     invariants_file = args.invariants or DEFAULT_INVARIANTS_PATH
     invariants_path = str(invariants_file.resolve())
     invariants = load_invariants(invariants_file)
+    noisy_returns: NoisyReturnsLevel = getattr(args, "noisy_returns", "off")
+    cache_ttl_turns = int(getattr(args, "cache_ttl_turns", 5) or 5)
     load: LoadStage = args.load
     if args.profile == "standard":
         load = "stage1"
     elif args.profile == "adversarial":
         load = "stage2"
-    workload_turns = build_workload_turns(load)
+    workload_turns = build_workload_turns(load, noisy_returns=noisy_returns)
     invariant_mode: InvariantMode = getattr(args, "invariant_mode", "baseline")
     raw_system_prompt = _build_system_prompt(schema_sql, invariants_file, args.prompt_file)
     turn1_user_raw = decorate_turn_prompt(
@@ -1313,6 +1592,9 @@ def run_dyno(args: argparse.Namespace) -> int:
         "floor_tokenizer": floor_tokenizer,
         "anthropic_prompt_cache": bool(getattr(args, "anthropic_prompt_cache", False)),
         "schema_churn_mode": "off",
+        "noisy_returns": noisy_returns,
+        "cache_ttl_turns": cache_ttl_turns,
+        "reference_provider": str(getattr(args, "provider", "anthropic")),
     }
     if args.tag:
         metadata["tag"] = args.tag
@@ -1331,6 +1613,8 @@ def run_dyno(args: argparse.Namespace) -> int:
     exit_code = 0
     last_valid_sql = schema_sql.strip()
     last_valid_turn = 0
+    sql_schema_per_call_toks, _ = count_text_tokens(system_prompt)
+    cumulative_sql_return_tokens = 0
 
     try:
         for workload_turn in workload_turns[: args.max_turns]:
@@ -1497,12 +1781,27 @@ def run_dyno(args: argparse.Namespace) -> int:
                     f"cascading regressions: {cascading_regressions}] {validation.diagnostic_reason}"
                 )
 
+            call_count = 1 + repair_attempts
+            turn_noise_toks = 0
+            if noisy_returns != "off" and "[TOOL RETURN TELEMETRY" in effective_prompt:
+                _, _, telemetry_chunk = effective_prompt.partition("[TOOL RETURN TELEMETRY")
+                turn_noise_toks, _ = count_text_tokens("[TOOL RETURN TELEMETRY" + telemetry_chunk)
+            cumulative_sql_return_tokens += turn_noise_toks
+            schema_toks, tool_ret_toks, history_toks = _reconcile_token_breakdown(
+                total_in_tokens,
+                sql_schema_per_call_toks * call_count,
+                cumulative_sql_return_tokens * call_count,
+            )
+
             record = TurnRecord(
                 turn=workload_turn.turn,
                 latency_ms=total_latency_ms,
                 input_tokens=total_in_tokens,
                 output_tokens=total_out_tokens,
                 cached_input_tokens=total_cached_tokens,
+                schema_tokens=schema_toks,
+                tool_return_tokens=tool_ret_toks,
+                history_tokens=history_toks,
                 **_cache_telemetry_from_totals(
                     total_cache_creation=total_cache_creation,
                     total_uncached=total_uncached,
@@ -1555,11 +1854,12 @@ def run_dyno(args: argparse.Namespace) -> int:
     sheet.workload_verification_hash = compute_workload_verification_hash(
         args.schema,
         invariants_file,
+        noisy_returns=noisy_returns,
     )
     finalize_polyscore(sheet)
     export_path = export_dyno_sheet(sheet)
-    chart_path = export_html_dyno_chart(sheet)
-    report_path = export_markdown_report(sheet)
+    chart_path = export_html_dyno_chart(sheet, cache_ttl_turns=cache_ttl_turns)
+    report_path = export_markdown_report(sheet, cache_ttl_turns=cache_ttl_turns)
     no_timeslip = bool(getattr(args, "no_timeslip", False))
     direct = bool(getattr(args, "direct", False) or getattr(args, "no_anim", False))
     timeslip_path: Path | None = None
@@ -1588,7 +1888,82 @@ def run_dyno(args: argparse.Namespace) -> int:
         )
         _open_in_browser(target)
 
-    return exit_code
+    return exit_code, export_path
+
+
+def run_ab(args: argparse.Namespace) -> int:
+    """Execute back-to-back stock (Pass A) and tuned (Pass B) pulls, then compare."""
+    load_dotenv()
+    _validate_args(args)
+    console = _console()
+
+    # Guardrail: capture --mcp-url / --mcp-manifest ONCE before Pass A and reuse in Pass B
+    # so a remote MCP server cannot drift or flake between passes.
+    pre_captured_mcp: tuple[dict[str, Any], dict[str, Any] | None] | None = None
+    if getattr(args, "track", "sql") == "mcp" and (
+        getattr(args, "mcp_url", None) or getattr(args, "mcp_manifest", None)
+    ):
+        bundled_manifest = load_mcp_manifest(args.manifest)
+        pre_captured_mcp = _resolve_external_mcp_capture(args, bundled_manifest)
+        cap_meta = pre_captured_mcp[1] or {}
+        console.print(
+            f"[cyan]Captured external MCP manifest once for A/B parity[/cyan] "
+            f"({cap_meta.get('external_tool_count', 0)} added tools, "
+            f"sha256={str(cap_meta.get('external_tools_sha256', ''))[:12]})"
+        )
+
+    stock_args = copy.deepcopy(args)
+    stock_args.ab = False
+    stock_args.tuned_base_url = None
+    stock_args.tuned_payload_transform = None
+    stock_args.tag = getattr(args, "stock_tag", "stock") or "stock"
+    stock_args.open_chart = False
+    stock_args.no_open = True
+
+    tuned_args = copy.deepcopy(args)
+    tuned_args.ab = False
+    tuned_args.tuned_base_url = None
+    tuned_args.tuned_payload_transform = None
+    tuned_args.tag = getattr(args, "tuned_tag", "tuned") or "tuned"
+    tuned_args.open_chart = False
+    tuned_args.no_open = True
+    if getattr(args, "tuned_base_url", None):
+        tuned_base = str(args.tuned_base_url)
+        tuned_args.base_url = tuned_base
+        if getattr(tuned_args, "provider", "anthropic") == "anthropic":
+            tuned_args.anthropic_base_url = tuned_base
+    if getattr(args, "tuned_payload_transform", None):
+        tuned_args.payload_transform = args.tuned_payload_transform
+
+    console.print(f"\n[bold cyan]=== A/B Pass A ({stock_args.tag}) ===[/bold cyan]")
+    rc_a, path_a = _execute_dyno_run(stock_args, pre_captured_mcp=pre_captured_mcp)
+    console.print(f"\n[bold green]=== A/B Pass B ({tuned_args.tag}) ===[/bold green]")
+    rc_b, path_b = _execute_dyno_run(tuned_args, pre_captured_mcp=pre_captured_mcp)
+
+    sheet_a = load_dyno_sheet(path_a)
+    sheet_b = load_dyno_sheet(path_b)
+    if (
+        sheet_a.workload_verification_hash
+        and sheet_b.workload_verification_hash
+        and sheet_a.workload_verification_hash != sheet_b.workload_verification_hash
+    ):
+        console.print(
+            "[yellow]Warning: A/B workload hashes differed between Pass A and Pass B.[/yellow]"
+        )
+
+    console.print(
+        f"\n[bold]=== A/B Comparison ({stock_args.tag} [rc={rc_a}] vs {tuned_args.tag} [rc={rc_b}]) ===[/bold]"
+    )
+    return run_compare(
+        str(path_a),
+        str(path_b),
+        open_chart=bool(getattr(args, "open_chart", False)),
+        no_open=bool(getattr(args, "no_open", False)),
+        direct=bool(getattr(args, "direct", False) or getattr(args, "no_anim", False)),
+        no_timeslip=bool(getattr(args, "no_timeslip", False)),
+        allow_mixed_modes=bool(getattr(args, "allow_mixed_modes", False)),
+        cache_ttl_turns=getattr(args, "cache_ttl_turns", 5),
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1597,6 +1972,8 @@ def main(argv: list[str] | None = None) -> int:
         _validate_args(args)
         if getattr(args, "verify", None):
             return run_verify(args.verify)
+        if getattr(args, "ab", False):
+            return run_ab(args)
         if args.compare:
             return run_compare(
                 args.compare[0],
@@ -1605,6 +1982,8 @@ def main(argv: list[str] | None = None) -> int:
                 no_open=bool(getattr(args, "no_open", False)),
                 direct=bool(getattr(args, "direct", False) or getattr(args, "no_anim", False)),
                 no_timeslip=bool(getattr(args, "no_timeslip", False)),
+                allow_mixed_modes=bool(getattr(args, "allow_mixed_modes", False)),
+                cache_ttl_turns=getattr(args, "cache_ttl_turns", 5),
             )
         return run_dyno(args)
     except KeyboardInterrupt:

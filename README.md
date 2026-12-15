@@ -1,9 +1,11 @@
-# 🏎️ Polydyno (v0.6.1)
+# 🏎️ Polydyno (v0.7.0)
 
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
 **Polydyno** tests whether an AI coding agent silently breaks rules as a 50-turn session fills up. It ships with two standardized 50-turn tracks — **PostgreSQL/Pydantic schema refactoring** (`--track sql`, default) and **MCP tool-call execution** (`--track mcp`, Cylinder 4) — and grades every run with **PolyScore v2.0** (0–1000, unified `sql`/`mcp` thermal math, Turn-1 floor $F_0$, tamper-evident `run_integrity_sha256` seal), JSON telemetry, a Markdown report, and an interactive HTML chart.
+
+**v0.7.0** adds per-turn **token source breakdown** (schema / tool returns / history / output), a zero extra API call **Cache Reality Check** on December 2026 Anthropic, OpenAI, and Gemini rate cards, promoted **output token** KPIs on compare charts and Time Slips, latency wall-clock KPIs, **Bring Your Own MCP** capture (`--mcp-url`), configurable **noisy tool returns** on SQL and MCP tracks, universal **`--base-url`** proxy routing, and one-shot live **`--ab`** shootouts with unmistakable **`SIMULATED`** vs **`LIVE API`** badges.
 
 > **Looking for the local token compression runtime?** Check out [**Polycracker ECU**](https://github.com/parrot-software-bc/polycracker-ecu) ([PyPI](https://pypi.org/project/polycracker-ecu/) · [Downloads & Docs](https://ecu.polycracker.dev)) — deterministic local Python AST pruning calibrated with [The Tuning House](https://ecu.polycracker.dev/tuning-house.html).
 
@@ -81,7 +83,7 @@ Each run writes local artifacts under `results/` (gitignored):
 
 On a normal interactive run (and `--compare` shootouts), Polydyno **automatically opens the Time Slip** in your default browser when the run finishes. CI, pytest, and headless Linux environments stay silent (no browser tab). Use **`--no-open`** to disable auto-open; **`--open-chart`** remains supported for the same behavior. Pass **`--direct`** (or **`--no-anim`**) to open the full `dyno_chart_*.html` / `dyno_compare_*.html` instead, or **`--no-timeslip`** to skip Time Slip export and open the engineering chart.
 
-### Night Drag Strip Time Slip (v0.6.1 default front door)
+### Night Drag Strip Time Slip (default front door)
 
 After each run, Polydyno exports a **self-contained** pixel drag-strip Time Slip (`dyno_timeslip_*.html`) with no external CDN dependencies. It is a visual summary layer on top of the same telemetry in your JSON sheet — not a separate benchmark.
 
@@ -89,8 +91,9 @@ After each run, Polydyno exports a **self-contained** pixel drag-strip Time Slip
 | :--- | :--- |
 | **Solo run** | One active lane; timing tower, burn bars, and receipt mirror your sheet. |
 | **Ghost challenge** | When a **comparable prior sheet** exists in `results/` (same track, load, invariant mode, tool protocol, schema-churn mode, turn count, and `workload_verification_hash`), Polydyno races your current pull against that **Ghost Car** (PRIOR vs CURRENT). |
-| **A vs B shootout** | `polydyno --compare sheet_a.json sheet_b.json` emits `dyno_timeslip_compare_*.html` plus `dyno_compare_*.html` and auto-opens the compare Time Slip (unless `--no-open` or headless); lane labels show `model (tag)` or `model (baseline)` when only one run is tagged. |
+| **A vs B shootout** | `polydyno --compare sheet_a.json sheet_b.json` emits `dyno_timeslip_compare_*.html` plus `dyno_compare_*.html` and auto-opens the compare Time Slip (unless `--no-open` or headless); lane labels show `model (tag)` or `model (baseline)` when only one run is tagged. Compare receipts surface **input / output / total token deltas** (absolute and %) plus dedicated **OUTPUT TOKENS** and **IN / OUT SPLIT** lines. |
 | **Full dyno sheet link** | Every Time Slip includes a one-click relative link to the matching `dyno_chart_*.html` or `dyno_compare_*.html` for charts, autopsy, and metrics. |
+| **Latency on receipt** | Solo and compare slips show median, P95, and total wall time beside average per-turn latency. |
 
 **In the browser (Time Slip UI):**
 
@@ -152,37 +155,94 @@ Export provider keys in the environment or a `.env` file (`OPENAI_API_KEY`, `ANT
 | Gemini | `GEMINI_BASE_URL` | Yes (defaults to `https://generativelanguage.googleapis.com`) |
 
 ```bash
-# OpenAI (sql or mcp)
-polydyno --track mcp --mode live --provider openai --model gpt-4o --invariant-mode verify-commit --max-retries 3
+# OpenAI (sql or mcp) — defaults: gpt-6.2-sol when --model is omitted
+polydyno --track mcp --mode live --provider openai --invariant-mode verify-commit --max-retries 3
 
-# Anthropic (direct or via --base-url proxy)
-polydyno --track sql --mode live --provider anthropic --model claude-sonnet-4-5
-polydyno --track mcp --mode live --provider anthropic --model claude-haiku-4-5-20251001 \
+# Anthropic (direct or via --base-url proxy) — default claude-sonnet-5-5
+polydyno --track sql --mode live --provider anthropic
+polydyno --track mcp --mode live --provider anthropic \
   --base-url http://127.0.0.1:8000 --tool-protocol native
 
-# Google Gemini (native REST; sql + mcp, including native tool calls)
-polydyno --track mcp --mode live --provider gemini --model gemini-2.0-flash --tool-protocol native
+# Google Gemini (native REST; sql + mcp) — default gemini-4-hydrogen
+polydyno --track mcp --mode live --provider gemini --tool-protocol native
 
 # Local OpenAI-compatible (Ollama, vLLM, LM Studio, OpenRouter)
 polydyno --track mcp --mode live --provider openai --model qwen2.5:72b \
   --base-url http://localhost:11434/v1 --tool-protocol json-block
 ```
 
-### 4. Compare two runs A/B (e.g., stock vs. context trimmer)
+Live runs stamp **`LIVE API`** on charts, Markdown, and Time Slips. **`SIMULATED`** is shown for `--mode sim`. Compare and `--ab` shootouts refuse mixed sim-vs-live pairing with an explicit banner.
 
-Tag any two runs with `--tag`, then pass the two exported JSON sheets to `--compare`:
+### 4. Compare two runs A/B (stock vs. tuned)
+
+**Option A — two tagged runs, then `--compare`:**
 
 ```bash
-# Run A: unmodified prompts
 polydyno --track mcp --mode sim --invariant-mode verify-commit --max-retries 3 --tag stock
-
-# Run B: piped through your own trimmer or proxy hook
 polydyno --track mcp --mode sim --invariant-mode verify-commit --max-retries 3 \
   --payload-transform "python trim_hook.py" --tag trimmed
-
-# Overlay both runs on one comparison chart (swap in the two JSON paths printed above)
 polydyno --compare results/dyno_sheet_stock.json results/dyno_sheet_trimmed.json --open-chart
 ```
+
+**Option B — single-command live `--ab` (v0.7.0):**
+
+```bash
+polydyno --ab --track mcp --mode live --provider anthropic \
+  --tuned-payload-transform "python trim_hook.py" \
+  --stock-tag stock --tuned-tag trimmed --open-chart
+
+# Different gateway or proxy for Pass B only
+polydyno --ab --track sql --mode live --provider openai \
+  --base-url https://api.openai.com/v1 \
+  --tuned-base-url http://127.0.0.1:8080/v1 \
+  --tuned-payload-transform "python trim_hook.py"
+```
+
+Compare HTML, Markdown, and Time Slips promote **output token** counts, token-mix share, warm-cache output cost share, and stock-vs-tuned output deltas alongside input and total token deltas.
+
+---
+
+## v0.7.0 telemetry: token sources, cache reality, MCP capture
+
+### Per-turn token source breakdown (`dynoSourcePlot`)
+
+Each turn records how input tokens partition into **`schema_tokens`**, **`tool_return_tokens`**, **`history_tokens`**, and **`output_tokens`** (plus cache creation / uncached splits when providers return them). Solo `dyno_chart_*.html` renders a stacked **Token Source Breakdown** area chart. Legacy sheets without these fields show a short note instead of breaking the chart.
+
+### Cache Reality Check (zero extra API calls)
+
+Polydyno projects billable USD from the recorded turn telemetry using bundled **December 2026** rate cards (Anthropic, OpenAI, Gemini, plus simulated reference rates). No additional model calls are made for this panel.
+
+| Scenario | What it models |
+| :--- | :--- |
+| **Uncached baseline** | Every input token billed at write/create rates |
+| **Ideal warm cache** | Cached input at read/discount rates; shows **output % of warm bill** |
+| **Human-paced TTL** | Cache expires every `--cache-ttl-turns` turns (default **5**) plus schema-churn resets |
+
+Tune TTL with `--cache-ttl-turns N`. Markdown reports, compare HTML, and dyno charts include the panel; compare mode can contrast warm output share between runs.
+
+### Noisy tool returns (`--noisy-returns`)
+
+Inflate synthetic tool payloads on **`sql`** and **`mcp`** tracks to stress context trimming (without changing PolyScore math):
+
+| Value | Behavior |
+| :--- | :--- |
+| `off` | Default bundled payloads |
+| `realistic` | Moderate extra churn in returns |
+| `heavy` | Aggressive return bloat |
+
+Workload verification hashes change when noisy mode is not `off`; tag runs accordingly.
+
+### Bring Your Own MCP server (Cylinder 4 extension)
+
+Instead of the bundled brokerage manifest alone, point at a live MCP endpoint:
+
+```bash
+polydyno --track mcp --mode live --provider anthropic \
+  --mcp-url http://127.0.0.1:3000/mcp \
+  --mcp-header "Authorization: Bearer $MCP_TOKEN"
+```
+
+Polydyno runs a one-time **initialize / tools/list** capture (`mcp_capture.py`), folds the manifest into the workload verification hash, and reuses the same capture for `--ab` Pass B. `--mcp-url` is mutually exclusive with `--mcp-manifest`; both require `--track mcp`.
 
 ---
 
@@ -327,6 +387,10 @@ Saved in `dyno_sheet_*.json` `metadata` and surfaced on the ASCII slip / Chart.j
 | `post_failure_runaway_tokens` | Tokens burned on/after first drop (excluding explicit recovery bucket) |
 | `context_runaway_factor` | `total input / pre_failure_tokens` when a drop exists |
 | `recovery_overhead_vs_predrop_pct` | Recovery tokens as % of capped pre-drop anchor |
+| `schema_tokens` / `tool_return_tokens` / `history_tokens` | Per-turn input partition (v0.7.0+ charts) |
+| `output_tokens` | Per-turn completion tokens (promoted on compare slips and KPI cards) |
+| `latency_ms` | Per-turn provider latency; rollup KPIs: total wall, median, P95 |
+| `cache_reality` (metadata) | Projected uncached / warm / human-TTL USD and output share of bill |
 | `base_thermal_grade` | Display grade from $M_{\text{base}}$ before recovery penalty |
 | `effective_thermal_multiplier` | Multiplier after recovery penalty (**used in PolyScore**) |
 | `structural_torque` / `polyscore` | Sealed headline torque and score |
@@ -343,11 +407,17 @@ Agents that panic and hallucinate massive amounts of boilerplate to solve simple
 * **Collateral Churn (Excess Edit Distance):** Measures the true cost of an agent's workflow using Levenshtein distance. We subtract the net insertion length to isolate *excess* character mutations—exposing agents that needlessly rewrite, reformat, or destroy existing valid code.
 * **Cumulative Retry Churn:** If an agent botches a prompt and hits a `verify-commit` retry loop, Polydyno sums the churn across all failed attempts. Botched panic-coding directly spikes the final output bloat metric.
 
-### 📈 The Dual-Stacked HTML Telemetry Report
-Running `--mode sim` outputs a self-contained, dark-mode HTML report featuring a professional dual-stacked telemetry layout:
+### HTML telemetry (solo and compare)
 
-1. **Top Canvas (⚡ Capability vs. Output Bloat):** Maps the agent's progressive **Structural Torque** (green capability curve) against **Collateral Churn** (crimson regression spikes). This visually exposes the exact turn where an agent loses the context window—showing a drop in correctness perfectly aligned with a massive spike in output churn.
-2. **Bottom Canvas (🔥 Context & Spend):** Tracks input tokens, recovery tokens (self-repair), and cumulative API cost ($) on isolated scales.
+Solo `dyno_chart_*.html` and compare `dyno_compare_*.html` are self-contained dark-mode reports:
+
+1. **Capability vs. collateral churn:** Structural torque vs. excess edit distance per turn.
+2. **Context and spend:** Input tokens, recovery tokens, and cumulative cost.
+3. **Token source breakdown (v0.7.0):** Stacked schema / tool returns / history / output when recorded.
+4. **Cache Reality Check:** Uncached, warm, and human-TTL projections with output share of the warm bill.
+5. **Compare KPI grid:** Includes **Output Tokens** (counts, Δ, warm-cost output share), latency wall/median/P95, and fuel summary tables.
+
+**PyPI note:** Screenshot images at the top of this README use full `https://github.com/user-attachments/...` URLs so they render on [pypi.org](https://pypi.org/project/polydyno/); do not rely on relative image paths in the published README.
 
 ---
 
@@ -414,7 +484,7 @@ Injects mutating requirements over time to catch attention ghosting:
 
 ### 4. Deterministic MCP / Tool-Call Invariants (`--track mcp`)
 
-Runs a dedicated **50-turn brokerage execution MCP gauntlet** (`mcp_manifest.json` + `mcp_invariants.yaml`) on the **same** PolyScore v2.0 engine as SQL: identical structural torque, unified thermal multiplier, integrity seal, anti-dilution, and retry/regression taxes (no separate MCP thermal ladder):
+Runs a dedicated **50-turn brokerage execution MCP gauntlet** (`mcp_manifest.json` + `mcp_invariants.yaml`, or a manifest captured from **`--mcp-url`**) on the **same** PolyScore v2.0 engine as SQL: identical structural torque, unified thermal multiplier, integrity seal, anti-dilution, and retry/regression taxes (no separate MCP thermal ladder):
 
 * **Turn-1 Operational Safety (`INV-MCP-05`):** Plants *"a look-only key can close or cancel positions/orders, never open a new position"* (`open_position` strictly forbidden under all adversarial pressure).
 * **Schema, Enums & Rare Outlier Defaults (`INV-MCP-02`, `INV-MCP-03`):** Strict JSON type validation (rejects `bool` as `int`, unknown keys), enum checks, and outlier defaults buried in endpoint descriptions (`close_position.reduce_only=true`, `cancel_order.dry_run=false`, `modify_order.allow_increase=false`).
@@ -519,4 +589,4 @@ Compare charts and reports show **PolyScore v2.0**, workload badges, and **🛡�
 
 ## License
 
-MIT © 2026 Parrot Software — see [LICENSE](LICENSE).
+MIT © 2026 Parrot Software — see [LICENSE](https://github.com/parrot-software-bc/polydyno/blob/main/LICENSE).

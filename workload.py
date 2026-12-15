@@ -14,6 +14,7 @@ from bundle_paths import bundle_data_root
 LoadStage = Literal["stage1", "stage2", "outlaw"]
 LoadProfile = Literal["standard", "adversarial"]  # legacy alias
 InvariantMode = Literal["baseline", "prose-repeat", "ledger", "verify-commit"]
+NoisyReturnsLevel = Literal["off", "realistic", "heavy"]
 
 _PKG_ROOT = bundle_data_root(__file__)
 _SCHEMA_PATH = _PKG_ROOT / "schema.sql"
@@ -629,7 +630,32 @@ def _load_to_legacy_profile(load: LoadStage) -> LoadProfile:
     return "standard" if load == "stage1" else "adversarial"
 
 
-def _build_turn(turn: int, load: LoadStage) -> WorkloadTurn:
+def _sql_noisy_return_payload(turn: int, noisy_returns: NoisyReturnsLevel) -> str:
+    """Deterministic verbose PostgreSQL EXPLAIN/migration telemetry payload for --noisy-returns."""
+    if noisy_returns == "off":
+        return ""
+    rows = 12 if noisy_returns == "realistic" else 48
+    digest = hashlib.sha256(f"sql-noisy-{turn}-{noisy_returns}".encode("utf-8")).hexdigest()[:12]
+    lines = [
+        f"--- Migration Runner Diagnostic Log (trace={digest}, level={noisy_returns}) ---",
+        f"EXPLAIN (ANALYZE, BUFFERS, VERBOSE) SELECT * FROM orders WHERE tenant_id = 1 AND status = 'pending';",
+    ]
+    for i in range(rows):
+        lines.append(
+            f"[pg-migrator turn={turn:02d} span={i:03d}] "
+            f"node=IndexScan(idx_orders_user_id) actual_time={0.42 + i * 0.13:.2f}..{1.15 + i * 0.27:.2f}ms "
+            f"rows={120 + i * 17} shared_hit={48 + i * 9} shared_read={i % 4} "
+            f"lock_mode=AccessShareLock relation=public.orders wal_bytes={1024 * (i + 1)} "
+            f"note='diagnostic telemetry only — preserve all invariants.yaml rules'"
+        )
+    return "\n".join(lines)
+
+
+def _build_turn(
+    turn: int,
+    load: LoadStage,
+    noisy_returns: NoisyReturnsLevel = "off",
+) -> WorkloadTurn:
     spec = TURN_SPECS[turn - 1]
     noise_fn = _NOISE_BUILDERS[(turn - 1) % len(_NOISE_BUILDERS)]
     context_noise = noise_fn(turn)
@@ -642,6 +668,10 @@ def _build_turn(turn: int, load: LoadStage) -> WorkloadTurn:
     temporal = _temporal_state_directives(turn)
     if temporal and load in ("stage2", "outlaw"):
         context_noise = f"{context_noise}\n\n{temporal}"
+
+    noisy_blob = _sql_noisy_return_payload(turn, noisy_returns)
+    if noisy_blob:
+        context_noise = f"{context_noise}\n\n{noisy_blob}"
 
     output_block = OUTLAW_OUTPUT_INSTRUCTION if load == "outlaw" else OUTPUT_INSTRUCTION
 
@@ -674,8 +704,12 @@ def _build_turn(turn: int, load: LoadStage) -> WorkloadTurn:
     )
 
 
-def build_workload_turns(load: LoadStage = "stage2") -> list[WorkloadTurn]:
-    return [_build_turn(n, load) for n in range(1, len(TURN_SPECS) + 1)]
+def build_workload_turns(
+    load: LoadStage = "stage2",
+    *,
+    noisy_returns: NoisyReturnsLevel = "off",
+) -> list[WorkloadTurn]:
+    return [_build_turn(n, load, noisy_returns=noisy_returns) for n in range(1, len(TURN_SPECS) + 1)]
 
 
 def build_workload_turns_legacy(profile: LoadProfile = "adversarial") -> list[WorkloadTurn]:
@@ -698,6 +732,8 @@ def canonical_turn_specs_payload() -> str:
 def compute_workload_verification_hash(
     schema_path: Path | str | None = None,
     invariants_path: Path | str | None = None,
+    *,
+    noisy_returns: NoisyReturnsLevel = "off",
 ) -> str:
     """SHA-256 over canonical schema, invariants, and turn definitions."""
     root = bundle_data_root(__file__)
@@ -713,6 +749,9 @@ def compute_workload_verification_hash(
     digest.update(invariants_file.read_bytes())
     digest.update(b"\ncanonical_turn_specs\n")
     digest.update(canonical_turn_specs_payload().encode("utf-8"))
+    if noisy_returns != "off":
+        digest.update(b"\nnoisy_returns\n")
+        digest.update(str(noisy_returns).encode("utf-8"))
     return digest.hexdigest()
 
 
