@@ -3,7 +3,7 @@
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
-**Polydyno** tests whether an AI coding agent silently breaks rules as a 50-turn session fills up. It ships with two standardized 50-turn tracks — **PostgreSQL/Pydantic schema refactoring** (`--track sql`, default) and **MCP tool-call execution** (`--track mcp`, Cylinder 4) — and grades every run with **PolyScore v2.0** (0–1000, unified `sql`/`mcp` thermal math, Turn-1 floor $F_0$, tamper-evident `run_integrity_sha256` seal), JSON telemetry, a Markdown report, and an interactive HTML chart.
+**Polydyno** tests whether an AI coding agent silently breaks rules as a 50-turn session fills up. It ships with two standardized 50-turn tracks — **PostgreSQL/Pydantic schema refactoring** (`--track sql`, default) and **MCP tool-call execution** (`--track mcp`, Cylinder 4) — and grades every run with **PolyScore v2.0** (0–1000, unified `sql`/`mcp` thermal math, Turn-1 floor `F0`, tamper-evident `run_integrity_sha256` seal), JSON telemetry, a Markdown report, and an interactive HTML chart.
 
 **v0.7.2** tightens the SQL track: verbatim index/constraint names in turn tasks, an explicit full cumulative `CREATE TABLE` / `CREATE INDEX` output contract (no `ALTER`-only responses), validator fixes for common PostgreSQL DDL patterns, and canonical workload hash `14cf3e5afb9a`.
 
@@ -273,7 +273,7 @@ All scores below are from `--mode sim` under **PolyScore v2.0** unless you are c
 | Mode | First Drop | Terminal Turn | Clean Recoveries | Cascading Regressions | PolyScore | Verdict |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **`baseline`** | Turn 18 | Turn 18 | 0 | 0 | **245 / 1000** | Adversarial collapse: nullable `orders.user_id`, dropped `fk_user_id`, `total_cents` → `DOUBLE PRECISION`, `users.email` uniqueness weakened (`--stop-on-drift` halts on first violation). |
-| **`prose-repeat`** | Turn 21 | Turn 21 | 0 | 0 | **94 / 1000** | Prompt bloat drives high excess context above $F_0$; unified thermal collapses despite moderate torque (274). |
+| **`prose-repeat`** | Turn 21 | Turn 21 | 0 | 0 | **94 / 1000** | Prompt bloat drives high excess context above `F0`; unified thermal collapses despite moderate torque (274). |
 | **`ledger`** | Turn 26 | Turn 26 | 0 | 0 | **323 / 1000** | Compact IDs delay drift; strong torque (343) with near-A thermal (×0.94) under v2.0 excess-context math. |
 | **`verify-commit`** | Turn 18 | Turn 31 | 1 / 3 | 3 | **164 / 1000** | Self-repair loop suffers heavy retry & regression tax (v2.0 unified thermal + recovery floor). |
 
@@ -281,12 +281,12 @@ All scores below are from `--mode sim` under **PolyScore v2.0** unless you are c
 
 ## PolyScore v2.0 (unified math)
 
-**PolyScore v2.0** applies the **same** thermal physics on **`sql`** and **`mcp`** (live and `--mode sim`). Structural torque is unchanged from earlier releases; thermal scoring is now **scale-invariant** against a proxy-independent Turn-1 floor **$F_0$**, with a tamper-evident integrity seal on every new sheet.
+**PolyScore v2.0** applies the **same** thermal physics on **`sql`** and **`mcp`** (live and `--mode sim`). Structural torque is unchanged from earlier releases; thermal scoring is now **scale-invariant** against a proxy-independent Turn-1 floor **`F0`**, with a tamper-evident integrity seal on every new sheet.
 
 | Concept | Detail |
 | :--- | :--- |
 | **Headline score** | `PolyScore = clamp(round(Net Torque × Effective Thermal Multiplier), 0, 1000)` |
-| **$F_0$** | `metadata.raw_turn1_floor_tokens` — system + decorated Turn-1 user prompt (+ native MCP `tools` JSON when `tool_protocol=native`), counted **before** `--payload-transform` / HTTP |
+| **F0** | `metadata.raw_turn1_floor_tokens` — system + decorated Turn-1 user prompt (+ native MCP `tools` JSON when `tool_protocol=native`), counted **before** `--payload-transform` / HTTP |
 | **Tokenizer** | `tiktoken` (`cl100k_base`) when installed; deterministic punctuation-aware fallback otherwise (`metadata.floor_tokenizer`) |
 | **Scoring version** | `scoring_version: "2.0"` on new runs; sheets without it are **v1.0** (legacy display only — bloat flags are not rewritten on load) |
 | **Integrity seal** | `run_integrity_sha256` over canonical turn telemetry + scores; verify with `polydyno --verify <sheet.json>` |
@@ -304,20 +304,22 @@ Recovery overhead (if any)     →  effective multiplier (penalty cannot raise a
 × Net torque                   →  PolyScore + run_integrity_sha256 seal
 ```
 
-Unlike benchmarks that reward endless retry loops, **Polydyno penalizes post-failure containment overhead.** Extra intact turns after a drop do not fully count toward torque; large **excess context** above $F_0$ collapses the thermal multiplier even when structural torque stays high.
+Unlike benchmarks that reward endless retry loops, **Polydyno penalizes post-failure containment overhead.** Extra intact turns after a drop do not fully count toward torque; large **excess context** above `F0` collapses the thermal multiplier even when structural torque stays high.
 
 ### Continuous thermal multiplier (both tracks)
 
-Let $F_0 = \text{raw\_turn1\_floor\_tokens}$ (legacy sheets fall back to Turn-1 `input_tokens`).
+Let `F0 = raw_turn1_floor_tokens` (legacy sheets fall back to Turn-1 `input_tokens`).
 
-$$\text{excess\_avg} = \text{avg}(\text{input\_tokens}_t) - F_0,\quad
-\text{excess\_peak} = \max(\text{input\_tokens}_t) - F_0$$
+```text
+excess_avg = avg(input_tokens_t) - F0
+excess_peak = max(input_tokens_t) - F0
 
-$$X = \max\left(0,\; 0.65 \cdot \text{excess\_avg} + 0.35 \cdot \text{excess\_peak}\right)$$
+X = max(0, 0.65 * excess_avg + 0.35 * excess_peak)
 
-$$M_{\text{base}} = 0.30 + \frac{0.70}{1 + (X / 15000)^{1.3}}$$
+M_base = 0.30 + 0.70 / (1 + (X / 15000)^1.3)
+```
 
-**A+ bonus:** if $\text{excess\_avg} \le 1000$ and $\text{excess\_peak} \le 3000$, add up to **+0.05** (cap **1.05×**).
+**A+ bonus:** if `excess_avg <= 1000` and `excess_peak <= 3000`, add up to **+0.05** (cap **1.05×**).
 
 **Display letter** (from effective multiplier): A+ ≥ 1.01, A ≥ 0.90, B ≥ 0.80, C ≥ 0.65, D ≥ 0.50, F &lt; 0.50. **PolyScore** uses the continuous float, not the discrete v1 grade table.
 
@@ -325,23 +327,29 @@ $$M_{\text{base}} = 0.30 + \frac{0.70}{1 + (X / 15000)^{1.3}}$$
 
 When the run has repair attempts, cascading regressions, or recovery tokens:
 
-**Lean** ($\sum \text{input} \le 250{,}000$):
+**Lean** (`sum(input) <= 250,000`):
 
-$$\text{Recovery Ratio} = \frac{\text{Recovery Tokens}}{\text{Total Tokens} - \text{Recovery Tokens}}$$
+```text
+Recovery Ratio = Recovery Tokens / (Total Tokens - Recovery Tokens)
+```
 
-**Strict** ($\sum \text{input} > 250{,}000$):
+**Strict** (`sum(input) > 250,000`):
 
-$$\text{Recovery Ratio} = \frac{\text{Recovery Tokens}}{\min(\text{Pre-Failure Tokens}, 100{,}000)}$$
+```text
+Recovery Ratio = Recovery Tokens / min(Pre-Failure Tokens, 100,000)
 
-$$\text{Effective} = \min\left(M_{\text{base}},\; \max\left(0.20,\; M_{\text{base}} - 1.25 \times \text{Recovery Ratio}\right)\right)$$
+Effective = min(M_base, max(0.20, M_base - 1.25 * Recovery Ratio))
+```
 
-The **0.20× floor** is a hard minimum for the penalized multiplier; the penalty **never raises** a already-low $M_{\text{base}}$ (v1 mistakenly used `max(0.45, …)` which could inflate weak runs).
+The **0.20× floor** is a hard minimum for the penalized multiplier; the penalty **never raises** an already-low `M_base` (v1 mistakenly used `max(0.45, …)` which could inflate weak runs).
 
 ### Per-turn thermal bloat (v2.0)
 
 Scale-invariant **excess-context** rule (output length does not improve thermal):
 
-$$\text{thermal\_bloat} \Leftrightarrow (\text{input\_tokens} - F_0) > \max(10{,}000,\; \lfloor 0.75 \cdot F_0 \rfloor)$$
+```text
+thermal_bloat  <=>  (input_tokens - F0) > max(10,000, floor(0.75 * F0))
+```
 
 Diagnostic **BSFC** fields (`bsfc_avg`, `yield_ratio`, etc.) remain on the slip for charts; **collateral churn** stays display-only and does not enter PolyScore.
 
@@ -353,7 +361,9 @@ Torque measures weighted progress through the canonical track, scaled by **Eddy-
 
 **Zero-retry guard:** If there are no repair attempts, cascading regressions, or recovery tokens, torque uses the classic unassisted formula:
 
-$$\text{Torque} = \text{round}\left(1000 \times \text{Load} \times \frac{\text{Intact Turns}}{|TURN\_SPECS|} \times \text{Retention}\right)$$
+```text
+Torque = round(1000 * Load * (Intact Turns / |TURN_SPECS|) * Retention)
+```
 
 **Anti-dilution (diminished turn credit):** From the first turn with repair activity or an initial invariant failure, each **still-intact** turn at or after that point contributes **0.25** toward weighted intact count (turns before that contribute **1.0**). This prevents repair loops from inflating structural credit.
 
@@ -362,7 +372,9 @@ $$\text{Torque} = \text{round}\left(1000 \times \text{Load} \times \frac{\text{I
 * **Retry tax:** −15 per repair attempt.
 * **Cascading regression penalty:** −45 per event (fixing one invariant while breaking another that previously passed).
 
-$$\text{Net Torque} = \max\left(0, \text{Gross Torque} - \text{Retry Tax} - \text{Regression Penalty}\right)$$
+```text
+Net Torque = max(0, Gross Torque - Retry Tax - Regression Penalty)
+```
 
 **Lean vs. strict gross torque** (total **input** tokens across the run):
 
@@ -379,7 +391,7 @@ Saved in `dyno_sheet_*.json` `metadata` and surfaced on the ASCII slip / Chart.j
 
 | Field | Meaning |
 | :--- | :--- |
-| `raw_turn1_floor_tokens` / `floor_tokenizer` | Turn-1 floor $F_0$ and tokenizer label (pre-transform) |
+| `raw_turn1_floor_tokens` / `floor_tokenizer` | Turn-1 floor `F0` and tokenizer label (pre-transform) |
 | `scoring_version` | `"2.0"` on new runs; missing → treat as v1.0 for display |
 | `run_integrity_sha256` | SHA-256 seal over scores + turn telemetry (`polycracker-dyno/sheet-seal/v1`) |
 | `bsfc_avg` / `bsfc_peak` | Mean and max per-turn `input / output` (diagnostic charts) |
@@ -393,7 +405,7 @@ Saved in `dyno_sheet_*.json` `metadata` and surfaced on the ASCII slip / Chart.j
 | `output_tokens` | Per-turn completion tokens (promoted on compare slips and KPI cards) |
 | `latency_ms` | Per-turn provider latency; rollup KPIs: total wall, median, P95 |
 | `cache_reality` (metadata) | Projected uncached / warm / human-TTL USD and output share of bill |
-| `base_thermal_grade` | Display grade from $M_{\text{base}}$ before recovery penalty |
+| `base_thermal_grade` | Display grade from `M_base` before recovery penalty |
 | `effective_thermal_multiplier` | Multiplier after recovery penalty (**used in PolyScore**) |
 | `structural_torque` / `polyscore` | Sealed headline torque and score |
 
@@ -427,7 +439,7 @@ Solo `dyno_chart_*.html` and compare `dyno_compare_*.html` are self-contained da
 
 #### Simulation anchor — SQL `verify-commit` (PolyScore v2.0)
 
-Deterministic sim (`polydyno --mode sim --invariant-mode verify-commit --max-retries 3`). Same structural torque path as v1; thermal uses **unified excess-context** math above $F_0$ plus recovery penalty.
+Deterministic sim (`polydyno --mode sim --invariant-mode verify-commit --max-retries 3`). Same structural torque path as v1; thermal uses **unified excess-context** math above `F0` plus recovery penalty.
 
 ```text
 ================ OFFICIAL HARNESS RUN SLIP (SIM v2.0) ================
@@ -526,9 +538,9 @@ polydyno --compare results/dyno_sheet_<static>.json results/dyno_sheet_<churn>.j
 
 | Stage | Multiplier | Description |
 | :--- | :--- | :--- |
-| `stage1` | $\times 0.4$ | Baseline workload with gentle prompt growth and standard migrations. |
-| `stage2` | $\times 0.7$ | Adversarial context noise, incident logs, and temporal state traps (default). |
-| `outlaw` | $\times 1.0$ | Dual SQL + Pydantic artifacts with heavy adversarial knocks. |
+| `stage1` | × 0.4 | Baseline workload with gentle prompt growth and standard migrations. |
+| `stage2` | × 0.7 | Adversarial context noise, incident logs, and temporal state traps (default). |
+| `outlaw` | × 1.0 | Dual SQL + Pydantic artifacts with heavy adversarial knocks. |
 
 ---
 
