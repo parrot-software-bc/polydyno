@@ -37,7 +37,7 @@ def test_version_flag(capsys: pytest.CaptureFixture[str]) -> None:
         _parse_args(["--version"])
     assert exc.value.code == 0
     out = capsys.readouterr().out
-    assert "0.7.1" in out
+    assert "0.7.2" in out
 
 
 def test_normalize_cli_argv_preserves_tag_polydyno() -> None:
@@ -156,11 +156,11 @@ def _extract_latest_sheet_path(text: str) -> Path:
 @pytest.mark.parametrize(
     "argv,score,hash_prefix",
     [
-        (["--mode", "sim"], 245, "aa13421a3cdf"),
+        (["--mode", "sim"], 245, "14cf3e5afb9a"),
         (
             ["--mode", "sim", "--invariant-mode", "verify-commit", "--max-retries", "3"],
-            160,
-            "aa13421a3cdf",
+            164,
+            "14cf3e5afb9a",
         ),
         (["--track", "mcp", "--mode", "sim"], 154, "27f168c0468f"),
         (

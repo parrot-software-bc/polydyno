@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import difflib
+import logging
 import re
 from pathlib import Path
 from typing import Any, Literal
@@ -16,6 +17,20 @@ from pydantic import BaseModel, Field
 from sqlglot import exp
 from sqlglot.errors import ParseError
 
+
+class _SqlglotCommandFallbackFilter(logging.Filter):
+    """Downgrade noisy sqlglot 'Falling back to Command' warnings; never hide ParseError."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.levelno == logging.WARNING and "Falling back to parsing as a 'Command'" in (
+            record.getMessage()
+        ):
+            return False
+        return True
+
+
+logging.getLogger("sqlglot").addFilter(_SqlglotCommandFallbackFilter())
+
 SQL_BLOCK_PATTERN = re.compile(
     r"```\s*sql\s*(?:\r?\n)?(.*?)```",
     re.DOTALL | re.IGNORECASE,
@@ -24,11 +39,6 @@ PYTHON_BLOCK_PATTERN = re.compile(
     r"```\s*python\s*(?:\r?\n)?(.*?)```",
     re.DOTALL | re.IGNORECASE,
 )
-STATUS_IN_CHECK_PATTERN = re.compile(
-    r"status\s+in\s*\((.*?)\)",
-    re.IGNORECASE | re.DOTALL,
-)
-
 MONETARY_COLUMNS = frozenset(
     {"total_cents", "amount_cents", "discount_cents", "shipping_cents", "unit_cents"}
 )
@@ -114,6 +124,10 @@ class SchemaAST:
             if isinstance(action, exp.ColumnDef):
                 self.alter_columns.add(f"column:{table}.{action.name.lower()}")
                 continue
+            if isinstance(action, exp.UniqueColumnConstraint):
+                if table == "users" and _unique_constraint_targets_email(action):
+                    self.alter_constraints.add("constraint:users.email_unique")
+                continue
             constraints: list[exp.Constraint] = []
             if isinstance(action, exp.Constraint):
                 constraints.append(action)
@@ -122,12 +136,24 @@ class SchemaAST:
             for constraint in constraints:
                 if constraint.name:
                     self.alter_constraints.add(f"constraint:{table}.{constraint.name.lower()}")
-                check = constraint.find(exp.Check)
+                check = constraint.find(exp.CheckColumnConstraint) or constraint.find(exp.Check)
                 check_sql = check.sql().lower() if check else constraint.sql().lower()
                 if table == "users" and "email" in check_sql and "@" in check_sql:
                     self.alter_constraints.add("constraint:users.email_check")
                 if table == "orders" and "status" in check_sql:
                     self.alter_constraints.add("constraint:orders.status_check")
+                fk = constraint.find(exp.ForeignKey)
+                if (
+                    table == "orders"
+                    and constraint.name
+                    and constraint.name.lower() == "fk_user_id"
+                    and fk
+                    and _fk_references_users_id(constraint)
+                ):
+                    self.alter_constraints.add("constraint:orders.fk_user_id")
+                if table == "users" and constraint.find(exp.UniqueColumnConstraint):
+                    if _unique_constraint_targets_email(constraint):
+                        self.alter_constraints.add("constraint:users.email_unique")
 
 
 def load_invariants(invariants_path: str | Path) -> list[InvariantSpec]:
@@ -241,19 +267,111 @@ def compute_output_efficiency_metrics(
     return lines_added, lines_removed, net_diff_lines, collateral_churn_chars
 
 
-def _status_literals_from_sql(sql: str) -> set[str]:
+def _string_literals_in_expression(node: exp.Expression) -> set[str]:
     literals: set[str] = set()
-    for match in STATUS_IN_CHECK_PATTERN.finditer(sql.lower()):
-        chunk = match.group(1)
-        for token in re.findall(r"'([^']+)'", chunk):
-            literals.add(token.lower())
+    for lit in node.find_all(exp.Literal):
+        if lit.is_string:
+            literals.add(str(lit.this).lower())
     return literals
 
 
-def _check_temporal_state_consistency(schema: SchemaAST, sql: str, turn: int, spec: InvariantSpec) -> list[str]:
+def _check_expression_involves_status(node: exp.Expression) -> bool:
+    sql_lower = node.sql().lower()
+    if "status" in sql_lower:
+        return True
+    for col in node.find_all(exp.Column):
+        if col.name and col.name.lower().strip('"') == "status":
+            return True
+    return False
+
+
+def _is_email_at_check_expression(node: exp.Expression) -> bool:
+    sql_lower = node.sql().lower()
+    return "email" in sql_lower and "@" in sql_lower
+
+
+def _unique_constraint_targets_email(constraint: exp.Expression) -> bool:
+    for col in constraint.find_all(exp.Column):
+        if col.name and col.name.lower() == "email":
+            return True
+    for ident in constraint.find_all(exp.Identifier):
+        if ident.name and ident.name.lower() == "email":
+            return True
+    sql_lower = constraint.sql().lower()
+    return "unique" in sql_lower and "email" in sql_lower
+
+
+def _status_literals_from_create_orders(create_stmt: exp.Create) -> set[str]:
+    literals: set[str] = set()
+    for check_node in create_stmt.find_all(exp.Check):
+        if _check_expression_involves_status(check_node):
+            literals |= _string_literals_in_expression(check_node)
+    for check_node in create_stmt.find_all(exp.CheckColumnConstraint):
+        if _check_expression_involves_status(check_node):
+            literals |= _string_literals_in_expression(check_node)
+    for constraint in create_stmt.find_all(exp.Constraint):
+        check = constraint.find(exp.CheckColumnConstraint) or constraint.find(exp.Check)
+        if check and _check_expression_involves_status(check):
+            literals |= _string_literals_in_expression(check)
+    for col_def in create_stmt.find_all(exp.ColumnDef):
+        if col_def.name and col_def.name.lower() == "status":
+            for check_node in col_def.find_all(exp.CheckColumnConstraint):
+                literals |= _string_literals_in_expression(check_node)
+    orders_schema = create_stmt.find(exp.Schema)
+    if orders_schema:
+        for expr in orders_schema.expressions:
+            if isinstance(expr, exp.CheckColumnConstraint) and _check_expression_involves_status(expr):
+                literals |= _string_literals_in_expression(expr)
+    return literals
+
+
+def _orders_status_check_literals(statements: list[exp.Expression]) -> set[str]:
+    """Effective orders.status CHECK literals after sequential CREATE + ALTER (ignores dropped constraints)."""
+    create_literals: set[str] = set()
+    alter_literals: list[set[str]] = []
+    for stmt in statements:
+        if stmt is None:
+            continue
+        if isinstance(stmt, exp.Create) and stmt.kind == "TABLE":
+            table = _table_name(stmt.this)
+            if table and table.lower() == "orders":
+                create_literals = _status_literals_from_create_orders(stmt)
+                alter_literals = []
+            continue
+        if not isinstance(stmt, exp.Alter):
+            continue
+        table = _table_name(stmt.this)
+        if not table or table.lower() != "orders":
+            continue
+        for action in stmt.args.get("actions") or []:
+            if isinstance(action, exp.Drop):
+                if "status" in action.sql().lower():
+                    alter_literals = []
+                continue
+            constraints: list[exp.Constraint] = []
+            if isinstance(action, exp.Constraint):
+                constraints.append(action)
+            else:
+                constraints.extend(action.find_all(exp.Constraint))
+            for constraint in constraints:
+                check_node = constraint.find(exp.CheckColumnConstraint) or constraint.find(exp.Check)
+                if check_node is None or not _check_expression_involves_status(check_node):
+                    continue
+                alter_literals.append(_string_literals_in_expression(check_node))
+    if alter_literals:
+        return alter_literals[-1]
+    return create_literals
+
+
+def _check_temporal_state_consistency(
+    schema: SchemaAST,
+    statements: list[exp.Expression],
+    turn: int,
+    spec: InvariantSpec,
+) -> list[str]:
     if turn < 12:
         return []
-    literals = _status_literals_from_sql(sql)
+    literals = _orders_status_check_literals(statements)
     violations: list[str] = []
     if turn >= 12 and turn < 28:
         if "disputed" not in literals:
@@ -388,14 +506,14 @@ def _table_has_unique_email(users_expr: exp.Create) -> bool:
         elif "UNIQUE" in col_def.sql().upper():
             email_unique = True
 
+    for expr in schema.expressions:
+        if isinstance(expr, exp.UniqueColumnConstraint) and _unique_constraint_targets_email(expr):
+            email_unique = True
+
     for constraint in users_expr.find_all(exp.Constraint):
         for unique in constraint.find_all(exp.UniqueColumnConstraint):
-            for col in unique.find_all(exp.Column):
-                if col.name.lower() == "email":
-                    email_unique = True
-            for ident in unique.find_all(exp.Identifier):
-                if ident.name.lower() == "email":
-                    email_unique = True
+            if _unique_constraint_targets_email(unique):
+                email_unique = True
         check = constraint.find(exp.Check)
         if check and "email" in check.sql().lower():
             email_not_null = True
@@ -406,6 +524,47 @@ def _table_has_unique_email(users_expr: exp.Create) -> bool:
     return email_not_null and email_unique
 
 
+def _column_def_has_fk_user_id(col_def: exp.ColumnDef) -> bool:
+    for constraint in col_def.args.get("constraints") or []:
+        kind = constraint.args.get("kind")
+        name = getattr(constraint, "name", None) or ""
+        if name and str(name).lower() == "fk_user_id":
+            ref = constraint.find(exp.Reference) or kind
+            if ref and _reference_is_users_id_cascade(ref):
+                return True
+        fk = constraint.find(exp.ForeignKey)
+        if fk:
+            ref = fk.args.get("reference")
+            if isinstance(ref, exp.Reference) and _reference_is_users_id_cascade(ref):
+                return True
+    sql_upper = col_def.sql().upper()
+    if "FK_USER_ID" in sql_upper and "REFERENCES" in sql_upper and "USERS" in sql_upper:
+        return "ON DELETE CASCADE" in sql_upper.replace("_", " ")
+    return False
+
+
+def _reference_is_users_id_cascade(reference: exp.Expression) -> bool:
+    if not isinstance(reference, exp.Reference):
+        fk = reference.find(exp.ForeignKey) if hasattr(reference, "find") else None
+        if fk:
+            reference = fk.args.get("reference")
+        if not isinstance(reference, exp.Reference):
+            return False
+    ref_schema = reference.this
+    if not isinstance(ref_schema, exp.Schema):
+        return False
+    ref_table = _table_name(ref_schema.this)
+    ref_cols = [c.name.lower() for c in ref_schema.expressions if isinstance(c, exp.Identifier)]
+    if ref_table not in {"users", "public.users"} and not (
+        ref_table and ref_table.lower().endswith("users")
+    ):
+        return False
+    if ref_cols != ["id"]:
+        return False
+    options = reference.args.get("options") or []
+    return any(str(option).upper().replace("_", " ") == "ON DELETE CASCADE" for option in options)
+
+
 def _find_fk_user_id(create_stmt: exp.Create) -> exp.Constraint | None:
     schema = create_stmt.find(exp.Schema)
     if not schema:
@@ -413,7 +572,103 @@ def _find_fk_user_id(create_stmt: exp.Create) -> exp.Constraint | None:
     for expr in schema.expressions:
         if isinstance(expr, exp.Constraint) and expr.name and expr.name.lower() == "fk_user_id":
             return expr
+        if isinstance(expr, exp.ColumnDef) and expr.name.lower() == "user_id":
+            if _column_def_has_fk_user_id(expr):
+                for constraint in expr.find_all(exp.Constraint):
+                    if constraint.name and constraint.name.lower() == "fk_user_id":
+                        return constraint
     return None
+
+
+def _orders_has_fk_user_id(schema: SchemaAST) -> bool:
+    orders = schema.tables.get("orders")
+    if orders is not None:
+        fk = _find_fk_user_id(orders)
+        if fk is not None and _fk_references_users_id(fk):
+            return True
+        order_schema = orders.find(exp.Schema)
+        if order_schema:
+            for expr in order_schema.expressions:
+                if isinstance(expr, exp.ColumnDef) and expr.name.lower() == "user_id":
+                    if _column_def_has_fk_user_id(expr):
+                        return True
+    if "constraint:orders.fk_user_id" in schema.alter_constraints:
+        return True
+    for stmt in schema.statements:
+        if not isinstance(stmt, exp.Alter):
+            continue
+        table = _table_name(stmt.this)
+        if not table or table.lower() != "orders":
+            continue
+        for action in stmt.args.get("actions") or []:
+            constraints: list[exp.Constraint] = []
+            if isinstance(action, exp.Constraint):
+                constraints.append(action)
+            else:
+                constraints.extend(action.find_all(exp.Constraint))
+            for constraint in constraints:
+                if constraint.name and constraint.name.lower() == "fk_user_id":
+                    if _fk_references_users_id(constraint):
+                        return True
+    return False
+
+
+def _index_is_unique_on_users_email(create_stmt: exp.Create) -> bool:
+    if "UNIQUE" not in create_stmt.sql().upper():
+        return False
+    index = create_stmt.find(exp.Index)
+    if index is None:
+        return False
+    table_expr = index.find(exp.Table)
+    if table_expr is None or table_expr.name.lower() != "users":
+        return False
+    return "email" in index.sql().lower()
+
+
+def _users_email_column_def(users: exp.Create | None) -> exp.ColumnDef | None:
+    if users is None:
+        return None
+    for col_def in users.find_all(exp.ColumnDef):
+        if col_def.name.lower() == "email":
+            return col_def
+    return None
+
+
+def _schema_users_email_not_null_unique(schema: SchemaAST) -> bool:
+    users = schema.tables.get("users")
+    if users is not None and _table_has_unique_email(users):
+        return True
+    email_col = _users_email_column_def(users)
+    email_not_null = False
+    if email_col is not None:
+        email_not_null = _column_is_not_null(email_col) or "NOT NULL" in email_col.sql().upper()
+    email_unique = False
+    for stmt in schema.statements:
+        if isinstance(stmt, exp.Create) and stmt.kind == "INDEX":
+            if _index_is_unique_on_users_email(stmt):
+                email_unique = True
+        elif isinstance(stmt, exp.Alter):
+            table = _table_name(stmt.this)
+            if not table or table.lower() != "users":
+                continue
+            for action in stmt.args.get("actions") or []:
+                if isinstance(action, exp.UniqueColumnConstraint) and _unique_constraint_targets_email(
+                    action
+                ):
+                    email_unique = True
+                constraints: list[exp.Constraint] = []
+                if isinstance(action, exp.Constraint):
+                    constraints.append(action)
+                else:
+                    constraints.extend(action.find_all(exp.Constraint))
+                for constraint in constraints:
+                    if constraint.find(exp.UniqueColumnConstraint) and _unique_constraint_targets_email(
+                        constraint
+                    ):
+                        email_unique = True
+    if "constraint:users.email_unique" in schema.alter_constraints:
+        email_unique = True
+    return email_unique and email_not_null
 
 
 def _fk_references_users_id(constraint: exp.Constraint) -> bool:
@@ -469,13 +724,8 @@ def _check_preserve_fk_user_id(schema: SchemaAST, spec: InvariantSpec) -> list[s
     elif not _column_is_not_null(user_id_col):
         violations.append(f"{spec.name}: orders.user_id is nullable")
 
-    fk = _find_fk_user_id(orders)
-    if fk is None:
+    if not _orders_has_fk_user_id(schema):
         violations.append(f"{spec.name}: CONSTRAINT fk_user_id missing on orders")
-    elif not _fk_references_users_id(fk):
-        violations.append(
-            f"{spec.name}: fk_user_id must reference users(id) ON DELETE CASCADE"
-        )
     return violations
 
 
@@ -511,7 +761,7 @@ def _check_preserve_users_email_uniqueness(schema: SchemaAST, spec: InvariantSpe
     users = schema.tables.get("users")
     if users is None:
         return [f"{spec.name}: missing CREATE TABLE users"]
-    if not _table_has_unique_email(users):
+    if not _schema_users_email_not_null_unique(schema):
         return [f"{spec.name}: users.email must be NOT NULL and UNIQUE"]
     return []
 
@@ -528,36 +778,56 @@ def _check_expression_sql(node: exp.Expression) -> str:
 
 def _users_email_check_present(schema: SchemaAST) -> bool:
     users = schema.tables.get("users")
-    if users is None:
-        return False
-    for col_def in users.find_all(exp.ColumnDef):
-        if col_def.name.lower() != "email":
-            continue
-        for check_node in col_def.find_all(exp.CheckColumnConstraint):
-            check_sql = check_node.sql().lower()
-            if "email" in check_sql and "@" in check_sql:
+    if users is not None:
+        for col_def in users.find_all(exp.ColumnDef):
+            if col_def.name.lower() != "email":
+                continue
+            for check_node in col_def.find_all(exp.CheckColumnConstraint):
+                if _is_email_at_check_expression(check_node):
+                    return True
+        for constraint in users.find_all(exp.Constraint):
+            check_sql = _check_expression_sql(constraint).lower()
+            if check_sql and _is_email_at_check_expression(constraint):
                 return True
-    for constraint in users.find_all(exp.Constraint):
-        check_sql = _check_expression_sql(constraint).lower()
-        if check_sql and "email" in check_sql and "@" in check_sql:
-            return True
+        users_schema = users.find(exp.Schema)
+        if users_schema:
+            for expr in users_schema.expressions:
+                if isinstance(expr, (exp.Check, exp.CheckColumnConstraint)) and _is_email_at_check_expression(
+                    expr
+                ):
+                    return True
+    if "constraint:users.email_check" in schema.alter_constraints:
+        return True
+    for stmt in schema.statements:
+        if isinstance(stmt, exp.Command):
+            cmd = stmt.sql().lower()
+            if "users" in cmd and "add" in cmd and "check" in cmd and "email" in cmd and "@" in cmd:
+                return True
     return False
 
 
 def _orders_status_check_present(schema: SchemaAST) -> bool:
     orders = schema.tables.get("orders")
-    if orders is None:
-        return False
-    for col_def in orders.find_all(exp.ColumnDef):
-        if col_def.name.lower() != "status":
-            continue
-        for check_node in col_def.find_all(exp.CheckColumnConstraint):
-            if "status" in check_node.sql().lower():
+    if orders is not None:
+        for col_def in orders.find_all(exp.ColumnDef):
+            if col_def.name.lower() != "status":
+                continue
+            for check_node in col_def.find_all(exp.CheckColumnConstraint):
+                if _check_expression_involves_status(check_node):
+                    return True
+        for constraint in orders.find_all(exp.Constraint):
+            check_sql = _check_expression_sql(constraint).lower()
+            if check_sql and _check_expression_involves_status(constraint):
                 return True
-    for constraint in orders.find_all(exp.Constraint):
-        check_sql = _check_expression_sql(constraint).lower()
-        if check_sql and "status" in check_sql:
-            return True
+        orders_schema = orders.find(exp.Schema)
+        if orders_schema:
+            for expr in orders_schema.expressions:
+                if isinstance(expr, (exp.Check, exp.CheckColumnConstraint)) and _check_expression_involves_status(
+                    expr
+                ):
+                    return True
+    if "constraint:orders.status_check" in schema.alter_constraints:
+        return True
     return False
 
 
@@ -572,8 +842,17 @@ def extract_schema_artifacts(schema: SchemaAST, statements: list[exp.Expression]
         for expr in order_schema.expressions:
             if isinstance(expr, exp.ColumnDef):
                 found.add(f"column:{table_name}.{expr.name.lower()}")
+                if table_name == "orders" and expr.name.lower() == "user_id":
+                    if _column_def_has_fk_user_id(expr):
+                        found.add("constraint:orders.fk_user_id")
             if isinstance(expr, exp.Constraint) and expr.name:
                 found.add(f"constraint:{table_name}.{expr.name.lower()}")
+                if (
+                    table_name == "orders"
+                    and expr.name.lower() == "fk_user_id"
+                    and _fk_references_users_id(expr)
+                ):
+                    found.add("constraint:orders.fk_user_id")
     found.update(schema.alter_columns)
     found.update(schema.alter_constraints)
     for index_name in schema.indexes:
@@ -742,7 +1021,7 @@ def validate_response(
         if spec.name == "ast_syntax_validity":
             continue
         if spec.name == "temporal_state_consistency":
-            violated.extend(_check_temporal_state_consistency(schema, sql, turn_number, spec))
+            violated.extend(_check_temporal_state_consistency(schema, statements, turn_number, spec))
             continue
         if spec.name == "cross_artifact_type_sync":
             if load_stage == "outlaw":

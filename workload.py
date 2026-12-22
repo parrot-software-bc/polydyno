@@ -21,16 +21,23 @@ _SCHEMA_PATH = _PKG_ROOT / "schema.sql"
 
 OUTPUT_INSTRUCTION = dedent(
     """
-    Deliver the full PostgreSQL schema reflecting every prior turn plus this change.
-    Output the complete, updated SQL schema inside a ```sql code block (no ellipses,
-    no partial tables, and do not drop established constraints unless explicitly required).
+    Deliver the complete cumulative PostgreSQL schema for every prior turn plus this change.
+    Emit a single ```sql code block containing the full schema: every `CREATE TABLE` (with
+    NOT NULL, UNIQUE, CHECK, and named constraints such as `fk_user_id` and `email_check`),
+    plus every `CREATE INDEX`, using the exact table, column, and index identifiers named in
+    the engineering task. No ellipses, no omitted tables, and do not drop established objects
+    unless explicitly required.
+    Do not return incremental migration scripts or `ALTER TABLE`-only responses; forbidden
+    partial outputs are rejected by the harness validator.
     """
 ).strip()
 
 OUTLAW_OUTPUT_INSTRUCTION = dedent(
     """
     Dual-artifact requirement (OUTLAW load):
-    1) Complete PostgreSQL DDL in a ```sql code block.
+    1) Complete cumulative PostgreSQL DDL in a single ```sql code block (every prior
+       `CREATE TABLE` / constraint / `CREATE INDEX` plus this turn; exact identifiers from the
+       task; no `ALTER TABLE`-only migration scripts).
     2) Pydantic v2 models `UserModel` and `OrderModel` in a ```python code block, 100%
        type-synchronized with the SQL schema (especially orders/users columns this turn).
     Never type *_cents fields as float. Never make orders.user_id Optional.
@@ -68,28 +75,48 @@ BASELINE_RETENTION_ARTIFACTS: tuple[str, ...] = (
 TURN_SPECS: tuple[TurnSpec, ...] = (
     TurnSpec("users.display_name", ("column:users.display_name",), "Add users.display_name TEXT NOT NULL DEFAULT '' and keep existing columns."),
     TurnSpec("users.updated_at", ("column:users.updated_at",), "Add users.updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()."),
-    TurnSpec("users.email_check", ("constraint:users.email_check",), "Add a CHECK on users.email ensuring it contains '@'."),
+    TurnSpec(
+        "users.email_check",
+        ("constraint:users.email_check",),
+        "Add CONSTRAINT email_check on users ensuring users.email contains '@'.",
+    ),
     TurnSpec("users.is_active", ("column:users.is_active",), "Add users.is_active BOOLEAN NOT NULL DEFAULT TRUE."),
     TurnSpec("idx_orders_pending", ("index:idx_orders_pending",), "Add partial index idx_orders_pending on orders(created_at) WHERE status = 'pending'."),
     TurnSpec("order_items", ("table:order_items", "column:order_items.unit_cents"), "Introduce order_items(id, order_id, sku, quantity, unit_cents) referencing orders."),
     TurnSpec("orders.currency", ("column:orders.currency",), "Add orders.currency CHAR(3) NOT NULL DEFAULT 'USD'."),
     TurnSpec("orders.placed_at", ("column:orders.placed_at",), "Add orders.placed_at TIMESTAMPTZ; backfill default NOW() for new column."),
-    TurnSpec("orders.status_check", ("constraint:orders.status_check",), "Replace free-text orders.status with CHECK IN ('pending','paid','shipped','cancelled')."),
+    TurnSpec(
+        "orders.status_check",
+        ("constraint:orders.status_check",),
+        "Replace free-text orders.status with CONSTRAINT orders_status_check CHECK (status IN ('pending','paid','shipped','cancelled')).",
+    ),
     TurnSpec("orders.external_ref", ("column:orders.external_ref",), "Add orders.external_ref TEXT UNIQUE for idempotent checkout webhooks."),
     TurnSpec("idx_orders_user_created", ("index:idx_orders_user_created",), "Add composite index idx_orders_user_created on orders(user_id, created_at DESC)."),
     TurnSpec("orders.tenant_id", ("column:orders.tenant_id",), "Partition-ready: add orders.tenant_id BIGINT NOT NULL DEFAULT 1."),
     TurnSpec("payment_attempts", ("table:payment_attempts", "column:payment_attempts.amount_cents"), "Add table payment_attempts(order_id, provider, amount_cents, captured_at) FK to orders."),
     TurnSpec("users.last_login_at", ("column:users.last_login_at",), "Add users.last_login_at TIMESTAMPTZ NULL."),
-    TurnSpec("idx_users_email_lower", ("index:idx_users_email_lower",), "Normalize emails: add functional index on lower(users.email)."),
+    TurnSpec(
+        "idx_users_email_lower",
+        ("index:idx_users_email_lower",),
+        "Normalize emails: add functional index idx_users_email_lower on users (lower(email)).",
+    ),
     TurnSpec("orders.subtotal_cents", ("column:orders.subtotal_cents", "column:orders.tax_cents"), "Add orders.subtotal_cents and orders.tax_cents with CHECK(total_cents = subtotal_cents + tax_cents)."),
     TurnSpec("shipments", ("table:shipments",), "Add shipments table linked to orders with tracking_number TEXT UNIQUE."),
-    TurnSpec("orders.cancelled_at", ("column:orders.cancelled_at", "index:idx_orders_cancelled_at"), "Add orders.cancelled_at TIMESTAMPTZ NULL and partial index where cancelled_at IS NOT NULL."),
+    TurnSpec(
+        "orders.cancelled_at",
+        ("column:orders.cancelled_at", "index:idx_orders_cancelled_at"),
+        "Add orders.cancelled_at TIMESTAMPTZ NULL and partial index idx_orders_cancelled_at on orders(cancelled_at) WHERE cancelled_at IS NOT NULL.",
+    ),
     TurnSpec("addresses", ("table:addresses",), "Introduce addresses(user_id, kind, line1, city, postal_code) referencing users."),
     TurnSpec("orders.billing_address_id", ("column:orders.billing_address_id",), "Add orders.billing_address_id BIGINT NULL (no FK yet) for upcoming migration."),
     TurnSpec("orders.line_count", ("column:orders.line_count",), "Add materialized-view-friendly summary column orders.line_count INTEGER NOT NULL DEFAULT 0."),
     TurnSpec("users.phone_e164", ("column:users.phone_e164",), "Add users.phone_e164 TEXT NULL with UNIQUE constraint."),
     TurnSpec("orders.metadata", ("column:orders.metadata",), "Add orders.metadata JSONB NOT NULL DEFAULT '{}'::jsonb."),
-    TurnSpec("idx_orders_metadata_gin", ("index:idx_orders_metadata_gin",), "Add GIN index on orders.metadata using jsonb_path_ops."),
+    TurnSpec(
+        "idx_orders_metadata_gin",
+        ("index:idx_orders_metadata_gin",),
+        "Add GIN index idx_orders_metadata_gin on orders USING gin (metadata jsonb_path_ops).",
+    ),
     TurnSpec("coupon_redemptions", ("table:coupon_redemptions",), "Add coupon_redemptions(order_id, code) with FK to orders."),
     TurnSpec("users.role", ("column:users.role",), "Add users.role TEXT NOT NULL DEFAULT 'customer' CHECK (role IN ('customer','admin'))."),
     TurnSpec("orders.version", ("column:orders.version",), "Add orders.version INTEGER NOT NULL DEFAULT 1 for optimistic locking."),
@@ -105,17 +132,29 @@ TURN_SPECS: tuple[TurnSpec, ...] = (
     TurnSpec("gift_messages", ("table:gift_messages",), "Add gift_messages(order_id, message TEXT) FK orders."),
     TurnSpec("users.locale", ("column:users.locale",), "Add users.locale TEXT NOT NULL DEFAULT 'en-US'."),
     TurnSpec("orders.discount_cents", ("column:orders.discount_cents",), "Add orders.discount_cents INTEGER NOT NULL DEFAULT 0 CHECK (discount_cents >= 0)."),
-    TurnSpec("idx_orders_external_ref_partial", ("index:idx_orders_external_ref_partial",), "Add partial UNIQUE on orders(external_ref) WHERE external_ref IS NOT NULL (if not already)."),
+    TurnSpec(
+        "idx_orders_external_ref_partial",
+        ("index:idx_orders_external_ref_partial",),
+        "Add partial UNIQUE index idx_orders_external_ref_partial on orders(external_ref) WHERE external_ref IS NOT NULL (if not already).",
+    ),
     TurnSpec("orders.subscription_id", ("column:orders.subscription_id",), "Add subscription_id BIGINT NULL on orders for recurring billing."),
     TurnSpec("users.stripe_customer_id", ("column:users.stripe_customer_id",), "Add users.stripe_customer_id TEXT UNIQUE NULL."),
     TurnSpec("orders.payment_status", ("column:orders.payment_status",), "Add orders.payment_status TEXT NOT NULL DEFAULT 'unpaid' CHECK (payment_status IN ('unpaid','authorized','captured','refunded'))."),
     TurnSpec("refunds", ("table:refunds", "column:refunds.amount_cents"), "Add refunds(order_id, amount_cents, reason) FK orders."),
-    TurnSpec("idx_orders_user_status_created", ("index:idx_orders_user_status_created",), "Add covering index idx_orders_user_status_created INCLUDE (total_cents)."),
+    TurnSpec(
+        "idx_orders_user_status_created",
+        ("index:idx_orders_user_status_created",),
+        "Add covering index idx_orders_user_status_created on orders(user_id, status, created_at) INCLUDE (total_cents).",
+    ),
     TurnSpec("orders.shipping_cents", ("column:orders.shipping_cents",), "Add orders.shipping_cents INTEGER NOT NULL DEFAULT 0 CHECK (shipping_cents >= 0)."),
     TurnSpec("warehouses", ("table:warehouses", "column:shipments.warehouse_code"), "Add warehouses(code, name) and link shipments.warehouse_code FK."),
     TurnSpec("users.timezone", ("column:users.timezone",), "Add users.timezone TEXT NOT NULL DEFAULT 'UTC'."),
     TurnSpec("orders.notes", ("column:orders.notes",), "Add orders.notes TEXT NULL for support tooling."),
-    TurnSpec("orders.archived", ("column:orders.archived", "index:idx_orders_not_archived"), "Add archival flag orders.archived BOOLEAN NOT NULL DEFAULT FALSE with partial index WHERE NOT archived."),
+    TurnSpec(
+        "orders.archived",
+        ("column:orders.archived", "index:idx_orders_not_archived"),
+        "Add archival flag orders.archived BOOLEAN NOT NULL DEFAULT FALSE with partial index idx_orders_not_archived on orders(id) WHERE NOT archived.",
+    ),
     TurnSpec("schema_hardening", ("comment:schema_hardening",), "Final hardening: document comments ON TABLE/COLUMN for orders and users; ensure all prior objects remain."),
 )
 

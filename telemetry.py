@@ -991,7 +991,7 @@ def _build_harness_summary(sheet: DynoRunSheet, latency: dict[str, float], crc: 
     first_drift = _first_drift_turn(sheet)
     failed_turn = next((t for t in turns if not t.invariant_intact), None)
     return {
-        "schema_version": "0.7.1",
+        "schema_version": "0.7.2",
         "run_mode": run_mode_label(sheet),
         "run_mode_badge": run_mode_badge(sheet),
         "track": str(sheet.metadata.get("track", "sql")),

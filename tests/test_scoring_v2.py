@@ -87,7 +87,7 @@ def test_v2_recovery_penalty_never_raises_low_thermal_multiplier() -> None:
 
 def test_integrity_seal_passes_genuine_sheet(tmp_path: Path) -> None:
     sheet = _minimal_sheet(inputs=[8000, 9000, 10_000], floor=6000)
-    sheet.workload_verification_hash = "aa13421a3cdf"
+    sheet.workload_verification_hash = "14cf3e5afb9a"
     finalize_polyscore(sheet)
     assert sheet.run_integrity_sha256
     ok, errs = verify_sheet_integrity(sheet)

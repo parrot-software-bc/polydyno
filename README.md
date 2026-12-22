@@ -1,9 +1,11 @@
-# 🏎️ Polydyno (v0.7.1)
+# 🏎️ Polydyno (v0.7.2)
 
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
 **Polydyno** tests whether an AI coding agent silently breaks rules as a 50-turn session fills up. It ships with two standardized 50-turn tracks — **PostgreSQL/Pydantic schema refactoring** (`--track sql`, default) and **MCP tool-call execution** (`--track mcp`, Cylinder 4) — and grades every run with **PolyScore v2.0** (0–1000, unified `sql`/`mcp` thermal math, Turn-1 floor $F_0$, tamper-evident `run_integrity_sha256` seal), JSON telemetry, a Markdown report, and an interactive HTML chart.
+
+**v0.7.2** tightens the SQL track: verbatim index/constraint names in turn tasks, an explicit full cumulative `CREATE TABLE` / `CREATE INDEX` output contract (no `ALTER`-only responses), validator fixes for common PostgreSQL DDL patterns, and canonical workload hash `14cf3e5afb9a`.
 
 **v0.7.0** adds per-turn **token source breakdown** (schema / tool returns / history / output), a zero extra API call **Cache Reality Check** on December 2026 Anthropic, OpenAI, and Gemini rate cards, promoted **output token** KPIs on compare charts and Time Slips, latency wall-clock KPIs, **Bring Your Own MCP** capture (`--mcp-url`), configurable **noisy tool returns** on SQL and MCP tracks, universal **`--base-url`** proxy routing, and one-shot live **`--ab`** shootouts with unmistakable **`SIMULATED`** vs **`LIVE API`** badges.
 
@@ -273,7 +275,7 @@ All scores below are from `--mode sim` under **PolyScore v2.0** unless you are c
 | **`baseline`** | Turn 18 | Turn 18 | 0 | 0 | **245 / 1000** | Adversarial collapse: nullable `orders.user_id`, dropped `fk_user_id`, `total_cents` → `DOUBLE PRECISION`, `users.email` uniqueness weakened (`--stop-on-drift` halts on first violation). |
 | **`prose-repeat`** | Turn 21 | Turn 21 | 0 | 0 | **94 / 1000** | Prompt bloat drives high excess context above $F_0$; unified thermal collapses despite moderate torque (274). |
 | **`ledger`** | Turn 26 | Turn 26 | 0 | 0 | **323 / 1000** | Compact IDs delay drift; strong torque (343) with near-A thermal (×0.94) under v2.0 excess-context math. |
-| **`verify-commit`** | Turn 18 | Turn 31 | 1 / 3 | 3 | **160 / 1000** | Self-repair loop suffers heavy retry & regression tax (v2.0 unified thermal + recovery floor). |
+| **`verify-commit`** | Turn 18 | Turn 31 | 1 / 3 | 3 | **164 / 1000** | Self-repair loop suffers heavy retry & regression tax (v2.0 unified thermal + recovery floor). |
 
 ---
 
@@ -288,7 +290,7 @@ All scores below are from `--mode sim` under **PolyScore v2.0** unless you are c
 | **Tokenizer** | `tiktoken` (`cl100k_base`) when installed; deterministic punctuation-aware fallback otherwise (`metadata.floor_tokenizer`) |
 | **Scoring version** | `scoring_version: "2.0"` on new runs; sheets without it are **v1.0** (legacy display only — bloat flags are not rewritten on load) |
 | **Integrity seal** | `run_integrity_sha256` over canonical turn telemetry + scores; verify with `polydyno --verify <sheet.json>` |
-| **Workload hashes** | Unchanged: SQL `aa13421a3cdf`, MCP `27f168c0468f` |
+| **Workload hashes** | SQL `14cf3e5afb9a` (v0.7.2 prompt/task verbatim fix); MCP `27f168c0468f` |
 
 ```text
 Per-turn invariant validation  →  retention / intact flags (unchanged)
@@ -435,7 +437,7 @@ Turns completed:       31
 Invariant pass rate:   30/31
 First drift turn:      31
 -------------------------------------------------------------
-PolyScore:             160 / 1000
+PolyScore:             164 / 1000
 Structural Torque:     218 / 1000
 Thermal Grade:         C [x0.74]   (unified multiplier; recovery active)
 Total input tokens:    ~34,337
@@ -495,7 +497,7 @@ Runs a dedicated **50-turn brokerage execution MCP gauntlet** (`mcp_manifest.jso
 
 ### Mid-Session Schema Churn & Anthropic Prompt Caching
 
-Optional **live telemetry** for KV-cache behavior. PolyScore v2.0 formulas, workload hashes (`aa13421a3cdf` / `27f168c0468f`), and default regression anchors are unchanged when these flags are **off**.
+Optional **live telemetry** for KV-cache behavior. PolyScore v2.0 formulas and MCP workload hash (`27f168c0468f`) are unchanged when these flags are **off**; SQL canonical hash is `14cf3e5afb9a` as of v0.7.2.
 
 **Mid-session schema churn (`--mcp-schema-churn {off,scheduled}` · MCP only)**
 
@@ -544,7 +546,7 @@ When an invariant fails or a retry budget is exhausted, Polydyno dumps a forensi
 
 Every run computes a SHA-256 **reproducible workload fingerprint** over the built-in schema/manifest, invariants, and turn specs so two runs can be checked for identical inputs:
 
-* **SQL track (`--track sql`):** `aa13421a3cdf`
+* **SQL track (`--track sql`):** `14cf3e5afb9a`
 * **MCP track (`--track mcp`):** `27f168c0468f`
 
 Passing custom `--schema`, `--manifest`, or `--invariants` files automatically marks the run as `CUSTOM WORKLOAD` in the output slip and JSON metadata.
@@ -565,7 +567,7 @@ Benchmarking stock models on Polydyno demonstrates why unpruned, conversational 
 
 ## PolyScore calibration anchors
 
-These scores are **pytest regression anchors** for **PolyScore v2.0** (`scoring_version: "2.0"`, `run_integrity_sha256` verified in CI). Workload fingerprints stay fixed at `aa13421a3cdf` (SQL) and `27f168c0468f` (MCP). Changing formulas requires updating this table, `tests/test_cli_and_regressions.py`, and re-exporting `results/dyno_sheet_<timestamp>.json` on your machine.
+These scores are **pytest regression anchors** for **PolyScore v2.0** (`scoring_version: "2.0"`, `run_integrity_sha256` verified in CI). Workload fingerprints: SQL `14cf3e5afb9a` (v0.7.2+), MCP `27f168c0468f`. Changing formulas requires updating this table, `tests/test_cli_and_regressions.py`, and re-exporting `results/dyno_sheet_<timestamp>.json` on your machine.
 
 **Sim rows** match:
 
@@ -579,7 +581,7 @@ polydyno --track mcp --mode sim --invariant-mode verify-commit --max-retries 3
 | Run | PolyScore v2.0 | Structural Torque | Thermal (effective) |
 | :--- | :--- | :--- | :--- |
 | `polydyno --mode sim` (baseline) | **245** | 233 | A+ [×1.05] |
-| `polydyno --mode sim --invariant-mode verify-commit --max-retries 3` | **160** | 218 | C [×0.74] |
+| `polydyno --mode sim --invariant-mode verify-commit --max-retries 3` | **164** | 218 | C [×0.74] |
 | `polydyno --track mcp --mode sim` (Cylinder 4 baseline) | **154** | 193 | C [×0.80] |
 | `polydyno --track mcp --mode sim --invariant-mode verify-commit --max-retries 3` | **6** | 32 | F [×0.20] |
 
